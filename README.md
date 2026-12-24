@@ -4,7 +4,7 @@ Run your tests on a single drop of [Blood](https://blood-lang.org/).
 
 Theranos is an unofficial test runner for Blood and a way to test code across languages. Run pytest, Vitest and Cargo together, check a single C++ file, or compare a Rust port with its Python reference. When the two disagree, Theranos can shrink the input and give you a regression test to keep.
 
-[Interactive guide](https://designxdevelop.com/tools/theranos/) · [Native Blood tests](#native-blood-tests) · [Differential testing](#shrink-a-disagreement) · [40 runners](https://designxdevelop.com/tools/theranos/#runners) · [Releases](https://github.com/designxdevelop/theranos/releases) · [Sample report](https://github.com/designxdevelop/theranos/releases/latest/download/sample-report.html)
+[Interactive guide](https://designxdevelop.com/tools/theranos/) · [Native Blood tests](#native-blood-tests) · [Differential testing](#shrink-a-disagreement) · [Compatibility checks](#compatibility-checks) · [40 runners](https://designxdevelop.com/tools/theranos/#runners) · [Releases](https://github.com/designxdevelop/theranos/releases) · [Sample report](https://github.com/designxdevelop/theranos/releases/latest/download/sample-report.html)
 
 ## Install
 
@@ -113,6 +113,18 @@ To try a migration, run your original command and the built-in version against t
 
 For example, if that comparison works for your project, you can use `"test": "theranos vitest run --no-isolate"` in `package.json`. Install Theranos on each machine that runs it. Avoid calling `npm test` from inside its own `test` script.
 
+### Compatibility checks
+
+[CI](https://github.com/designxdevelop/theranos/actions/workflows/verify.yml) compares the packaged Linux x86-64 executable with Mocha and pytest on three upstream suites. The [comparison script](tests/upstream.py) checks the source archives by SHA-256 and runs the bundled engines without Mocha or pytest. Then it changes one assertion in each temporary checkout, checks that both runners catch the same failure and restores the original files for a final run.
+
+| Upstream suite | Native runner | Passing on Linux, both engines | Deliberate failure, both engines |
+| --- | --- | ---: | --- |
+| [d3-format 3.1.0](https://github.com/d3/d3-format/tree/v3.1.0/test) | Mocha 9.2.2 | 154 | `test/format-test.js:9` |
+| [d3-color 3.1.0](https://github.com/d3/d3-color/tree/v3.1.0/test) | Mocha 9.2.2 | 170 | `test/rgb-test.js:18` |
+| [packaging 25.0](https://github.com/pypa/packaging/tree/25.0/tests) | pytest 9.2.0 | 26,948 | `tests/test_utils.py:43` |
+
+The comparison covers D3’s `test/**/*-test.js` glob and the full `packaging` tests directory. D3’s separate lint step is outside the comparison. Both Python runs use `packaging` from the checkout and its `pretend` test dependency. The results apply to these versions and tests. Check your own suite before switching.
+
 ### Call a framework or run files directly
 
 ```sh
@@ -149,11 +161,13 @@ Choose at most one mode. Theranos never downloads a missing framework by default
 
 | Built-in support | Scope |
 | --- | --- |
-| Jest, Vitest, Mocha, Bun test | Node 22.18+ or 24+. Suites, hooks, async tests, table cases, name filters, common matchers, assertion counts, function mocks, global stubs and method spies. TypeScript uses Node’s type stripping. |
-| pytest-style tests | Python 3.9+. Assertions, async tests, function-scoped fixtures, `tmp_path`, `monkeypatch`, `capsys`, `parametrize`, `raises`, `approx`, skips, `-k` and basic unittest cases. |
+| Jest, Vitest, Mocha, Bun test | Node 22.18+ or 24+. Suites, hooks, async tests, table cases, name filters, quoted Mocha globs, common matchers, assertion counts, function mocks, global stubs and method spies. TypeScript uses Node’s type stripping. |
+| pytest-style tests | Python 3.9+. Assertions, async tests, function-scoped fixtures, function and method hooks, `tmp_path`, `monkeypatch`, `capsys`, `parametrize`, `pytest.param`, `raises`, `approx`, skips, `xfail`, `-k`, `-q` and basic unittest cases. |
 | C and C++ | A C11 or C++17 compiler. Standalone builds get `theranos.h` and common GoogleTest, Catch2 and doctest macros. |
 
-The compatibility code is a subset. The JS runner shares one process across files and uses Node module resolution with support for relative extensionless imports. It doesn’t load framework config, Vite plugins or `.env` files. Use native tools for JSX, module mocking and per-file isolation. Python plugins, `conftest.py` and broader fixture scopes need pytest. Keep framework packages if you rely on their TypeScript declarations. For real C++ libraries, pass compiler/linker flags to `theranos --native cpp …` or use CTest.
+The compatibility code is a subset. The JS runner shares one process across files and uses Node module resolution with support for relative extensionless imports. It doesn’t load framework config, Vite plugins or `.env` files. Use native tools for JSX, module mocking and per-file isolation. Python plugins, `conftest.py`, project-level pytest settings and broader fixture scopes need pytest. Keep framework packages if you rely on their TypeScript declarations. For real C++ libraries, pass compiler/linker flags to `theranos --native cpp …` or use CTest.
+
+The bundled JS, Python and C/C++ test harnesses check that the suite finished. A test calling `exit(0)` partway through a run is an error. Standalone programs with their own `main` still follow the exit and output rules you specify. In bundled Python, `xfail` applies to the test body. Broken fixtures, setup and teardown still fail the run.
 
 ### All 40 runner IDs
 
@@ -174,7 +188,7 @@ A panel runs every sample against every target. This complete `theranos.json` ch
 
 ```json
 {
-  "$schema": "https://raw.githubusercontent.com/designxdevelop/theranos/v0.1.0/theranos.schema.json",
+  "$schema": "https://raw.githubusercontent.com/designxdevelop/theranos/v0.1.1/theranos.schema.json",
   "panels": [{
     "name": "Count bytes",
     "reference": "Python",
@@ -336,6 +350,14 @@ python3 tests/native.py --fetch pytest jest
 ```
 
 The opt-in [native smoke tests](tests/native.py) check passing and intentionally failing fixtures. They need the selected toolchains and may resolve packages over the network. `make wasm` builds the [Blood surface simulation](drop) used by the interactive guide and needs a WebAssembly linker.
+
+To reproduce the [upstream comparisons](#compatibility-checks) after building, use Node 24, npm, curl and uv. This command runs third-party test code with the native baselines in temporary environments. On macOS, both runners skip one Linux-only test.
+
+```sh
+npm exec --yes --ignore-scripts --package=mocha@9.2.2 -- \
+  uv run --isolated --no-project --python 3.12 --with pytest==9.2.0 --with pretend==1.0.9 \
+  tests/upstream.py
+```
 
 ## License
 

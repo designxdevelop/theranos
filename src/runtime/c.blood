@@ -66,10 +66,18 @@ static void th_register(th_case *item) {
 #define ASSERT_NEAR(x,y,d) REQUIRE(fabs((double)(x)-(double)(y))<=(d))
 int main(void) {
     if (!th_first) { fputs("No tests registered\n",stderr); return 2; }
+    /* Plain C programs need no marker. A program using this main leaves
+       an empty one behind if a test calls exit(0) or _Exit(0). */
+    const char *path = getenv("_THERANOS_COMPLETE");
+    FILE *done = path ? fopen(path, "wx") : NULL;
+    if (path && !done) { perror("theranos: opening completion file"); return 2; }
     for (th_case *item = th_first; item; item = item->next) {
         int before = th_errors;
         item->run();
         printf("%s %s\n",before == th_errors ? "PASS" : "FAIL",item->name);
+    }
+    if (done && (fputs("ok",done) == EOF || fclose(done))) {
+        perror("theranos: writing completion file"); return 2;
     }
     return th_errors ? 1 : 0;
 }

@@ -34,6 +34,7 @@ priv struct Answers {
 
 priv struct Search {
     commands: Vec<std.sys.Command>,
+    completions: Vec<Completion>,
     jobs: u64,
     started: u64,
     trials: Vec<Trial> = [],
@@ -56,9 +57,10 @@ priv fn probe(search: Search, args: Vec<str>) -> Option<Answers>
     let outputs: Vec<str> = []
     for i in 0..2 {
         let result = inspect_output(batch[i], Expected {}, commands[i], commands[i].timeout_ns / 1_000_000)
-        if result.status != .Pass { return .None }
-        outputs.push(result.stdout.clone())
+        check_completion(mut result, search.completions[i])?
+        if result.status == .Pass { outputs.push(result.stdout.clone()) }
     }
+    if outputs.len() != 2 { return .None }
     .Some(Answers { reference: outputs[0].clone(), target: outputs[1].clone() })
 }
 
@@ -116,14 +118,16 @@ priv fn shrink_failure(mut report: Report, work: Vec<Work>, env: Vec<str>, opts:
         let attempts = report.results[i].attempts
         if !(attempts.all { a => a.status == .Fail && a.reason.starts_with("stdout vs ") }) { continue }
         let commands: Vec<std.sys.Command> = []
+        let completions: Vec<Completion> = []
         for index in [ref_index, i] {
-            let cmd = command(report.results[index].check, work[index].run, env)
+            let cmd = command(report.results[index].check, work[index].run, env, work[index].completion.path)
             cmd.args.truncate(cmd.args.len() - check.sample_args.len())
             commands.push(move cmd)
+            completions.push(work[index].completion.clone())
         }
         let baseline = report.results[ref_index]
         let search = Search {
-            commands, jobs: std.num.min(report.jobs, 2), started: std.sys.Clock.now(),
+            commands, completions, jobs: std.num.min(report.jobs, 2), started: std.sys.Clock.now(),
             best: check.sample_args.clone(), answers: Answers {
                 reference: baseline.attempts[0].stdout.clone(), target: attempts[0].stdout.clone(),
             },

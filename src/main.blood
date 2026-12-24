@@ -1,6 +1,6 @@
 namespace theranos
 
-priv const VERSION: str = "0.1.0"
+priv const VERSION: str = "0.1.1"
 
 priv struct Problem {
     message: str,

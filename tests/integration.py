@@ -697,6 +697,27 @@ int main(int argc, char **argv) {
         replay = self.report(*shlex.split(witness["replay"])[1:], code=1)
         self.assertEqual(replay["results"][1]["check"]["binary_args"], ["13", "-17", "0"])
 
+    def test_shrink_rejects_an_unfinished_suite_even_with_identical_output(self):
+        # Match the harness's original stdout exactly, but exit before its
+        # assertion runs on the first confirmation probe.
+        self.write("check.c", """#include <theranos.h>
+TEST(amount) {
+    FILE *once = fopen("started", "wx");
+    if (!once) { puts("PASS amount"); exit(0); }
+    fclose(once);
+    CHECK(1);
+}
+""")
+        self.write("theranos.json", {"panels": [{
+            "name": "checks", "reference": "reference",
+            "targets": [{"name": "reference", "run": ["sh", "-c", "echo different", "--"]},
+                        {"name": "test", "framework": "c", "args": ["check.c"]}],
+            "samples": [{"name": "count", "args": ["20"]}]}]})
+        row = self.report("--builtin", "--shrink", code=1)["results"][1]
+        self.assertEqual(row["attempts"][0]["stdout"], "PASS amount\n")
+        self.assertNotIn("counterexample", row)
+        self.assertIn("Could not reproduce", row["attempts"][0]["reason"])
+
     def test_shrink_unstable_disagreement_and_generator_errors(self):
         panel = {"name": "ports", "reference": "a", "targets": [
             {"name": "a", "run": ["sh", "-c", "echo 0", "--"]},
@@ -770,6 +791,46 @@ int main(int argc, char **argv) {
         self.cli("--builtin", "jest", "valid.test.js")
         self.cli("--builtin", "jest", "valid.test.js", "empty.test.js", code=1)
 
+    def test_early_successful_exit_cannot_pass_a_partial_suite(self):
+        self.write("test_exit.py", "import os\ndef test_exit(): os._exit(0)\ndef test_later(): assert False")
+        self.write("quit.test.js", "test('exit', () => process.exit(0)); test('later', () => expect(1).toBe(2));")
+        self.write("quit.test.c", "#include <theranos.h>\nTEST(quit) { exit(0); }\nTEST(later) { CHECK(0); }")
+        self.write("quit_test.cpp", "#include <gtest/gtest.h>\nTEST(Suite, Quit) { _Exit(0); }")
+        run = self.report("--builtin", "test_exit.py", "quit.test.js", "quit.test.c", "quit_test.cpp", code=1)
+        self.assertEqual(run["failed"], 4)
+        for result in run["results"]:
+            [attempt] = result["attempts"]
+            self.assertEqual((result["status"], attempt["exit"]), ("error", 0))
+            self.assertIn("before completing", attempt["reason"])
+
+    def test_each_builtin_attempt_must_finish_independently(self):
+        self.write("test_repeat.py", """
+import os
+from pathlib import Path
+def test_repeat():
+    if Path("first").exists(): os._exit(0)
+    Path("first").touch()
+""")
+        self.write("other.test.js", "test('independent', () => expect(2 + 2).toBe(4))")
+        run = self.report("--builtin", "--repeat", "3", "test_repeat.py", "other.test.js", code=1)
+        self.assertEqual((run["passed"], run["failed"], run["flaky"]), (1, 1, 1))
+        py, js = run["results"]
+        self.assertEqual([a["status"] for a in py["attempts"]], ["pass", "error", "error"])
+        self.assertEqual([a["status"] for a in js["attempts"]], ["pass"] * 3)
+        self.cli("--builtin", "pytest", "--help")
+
+    def test_parallel_builtin_checks_share_a_binary_but_never_a_completion_file(self):
+        self.write("shared.c", "#include <theranos.h>\nTEST(ok) { CHECK(1); }")
+        self.write("theranos.json", {"panels": [{
+            "name": "workers", "reference": "a",
+            "targets": [{"name": n, "framework": "c", "args": ["shared.c"]} for n in "ab"],
+            "samples": [{"name": str(i)} for i in range(8)]}]})
+        result = self.report("--builtin", "-j", "4", "--repeat", "3")
+        self.assertEqual(result["passed"], 16)
+        self.assertEqual(sum(row["build_ms"] > 0 for row in result["results"]), 1)
+        for row in result["results"]:
+            self.assertEqual([a["stdout"] for a in row["attempts"]], ["PASS ok\n"] * 3)
+
     def test_js_selection_hooks_and_spies_without_a_project(self):
         self.write("ledger.test.ts", """
             import { describe, test, expect, vi } from 'vitest';
@@ -804,6 +865,38 @@ int main(int argc, char **argv) {
         """)
         self.cli("--builtin", "mocha", "--grep", "group ok", "test.js")
         self.cli("--builtin", "mocha", "--grep", "group no", "test.js", code=1)
+
+    def test_mocha_quoted_globs_keep_helpers_out_of_collection(self):
+        self.write("test/check.js", "module.exports = require('node:assert/strict')")
+        self.write("test/amount-test.js", "it('one', () => require('./check')(true))")
+        self.write("test/more/amount-test.js", "it('two', () => require('../check')(true))")
+        self.write("test/broken.js", "throw Error('not a test file')")
+        self.write("test/vendor/ignored-test.js", "throw Error('dependency')")
+        pattern = "test/**/*-test.js"
+        run = self.report("--builtin", "mocha", pattern, "test/amount-test.js")
+        log = run["results"][0]["attempts"][0]["stdout"]
+        self.assertRegex(log, r"\bpass 2\b")
+        self.cli("--builtin", "mocha", pattern, "missing/**/*.js", code=1)
+        self.write("test/more/amount-test.js", "it('two', () => require('../check')(false))")
+        self.cli("--builtin", "mocha", pattern, code=1)
+
+    def test_builtin_imports_commonjs_helpers_without_loading_an_installed_framework(self):
+        self.write("node_modules/@jest/globals/index.js", "throw Error('used the installed framework')")
+        self.write("amount.json", '{"amount": 42}')
+        self.write("helper.cjs", """
+const {test, expect} = require('@jest/globals');
+module.exports = () => test('from CJS', () => expect(require('./amount.json').amount).toBe(42));
+""")
+        self.write("one.test.mjs", "import register from './helper.cjs'; register();")
+        self.write("two.test.cts", """
+const {test, expect} = require('@jest/globals');
+const cents: number = 42;
+test('from CTS', () => expect(cents).toBe(42));
+""")
+        run = self.report("--builtin", "jest", "one.test.mjs", "two.test.cts")
+        self.assertRegex(run["results"][0]["attempts"][0]["stdout"], r"\bpass 2\b")
+        self.write("amount.json", '{"amount": 41}')
+        self.cli("--builtin", "jest", "one.test.mjs", code=1)
 
     def test_ts_imports_async_loading_globals_and_nested_matchers(self):
         self.write("package.json", {"type": "module"})
@@ -912,10 +1005,13 @@ def test_restored():
 def test_unwanted():
     assert False
 """)
-        result = self.report("--builtin", "pytest", "-q", "-k", "(charge or restored or network) and not unwanted")
+        result = self.report("--builtin", "pytest", "-v", "-k", "(charge or restored or network) and not unwanted")
         log = result["results"][0]["attempts"][0]["stdout"]
         self.assertEqual(log.count("PASS"), 3)
         self.assertIn("SKIP", log)
+        quiet = self.report("--builtin", "pytest", "-q", "-k", "charge or restored")
+        self.assertEqual(quiet["results"][0]["attempts"][0]["stdout"].strip(),
+                         "3 passed, 0 failed, 0 skipped, 0 xfailed, 0 xpassed")
         self.cli("--builtin", "pytest", "-k", "(unwanted or nonexistent)", code=1)
         self.cli("--builtin", "pytest", "-k", "charge or", code=1)
         self.cli("--builtin", "pytest", "test_math.py::TestLedger::test_charge")
@@ -962,6 +1058,153 @@ class TestLedger:
         ]:
             self.write("test_red.py", "import pytest\n" + body)
             self.cli("--builtin", "pytest", "test_red.py", code=1)
+
+    def test_pytest_parameter_marks_exception_info_and_totals(self):
+        self.write("test_rows.py", r"""
+import pytest
+
+@pytest.mark.parametrize("value, expected", [
+    pytest.param("42", 42, id="answer"),
+    pytest.param("?", 2, id="quarantined", marks=pytest.mark.skip(reason="offline")),
+    pytest.param("?", 3, marks=pytest.mark.xfail(raises=ValueError, strict=True)),
+    pytest.param("4", 4, marks=[pytest.mark.skipif(False, reason="ok"), pytest.mark.xfail()]),
+])
+def test_parse(value, expected):
+    assert int(value) == expected
+
+@pytest.mark.parametrize("value", [pytest.param((1, 2), id="one tuple")])
+def test_pair(value):
+    assert value == (1, 2)
+
+@pytest.mark.xfail(False, reason="fixed")
+def test_bad_input():
+    global recorded
+    recorded = True
+    bad = pytest.raises(ValueError, match="invalid")
+    with bad as error:
+        raise ValueError("invalid\nbalance")
+    with bad as second:
+        raise ValueError("invalid\ncurrency")
+    assert error.exconly() == "ValueError: invalid\nbalance"
+    assert second.exconly() == "ValueError: invalid\ncurrency"
+    assert error.match("balance$") and error.type is ValueError
+    assert error.value.args == ("invalid\nbalance",)
+""")
+        run = self.report("--builtin", "pytest")
+        log = run["results"][0]["attempts"][0]["stdout"]
+        self.assertIn("3 passed, 0 failed, 1 skipped, 1 xfailed, 1 xpassed", log)
+        self.assertIn("SKIP test_rows.py::test_parse[quarantined]", log)
+        selected = self.cli("--builtin", "pytest", "test_rows.py::test_parse[answer]").stdout
+        self.assertIn("1 passed, 0 failed, 0 skipped", selected)
+        self.assertNotIn("quarantined", selected)
+
+    def test_pytest_expected_failure_never_hides_broken_fixtures_or_wrong_error(self):
+        for body in [
+            "@pytest.mark.xfail(strict=True)\ndef test_bad(): pass",
+            "@pytest.mark.xfail(raises=ValueError)\ndef test_bad(): raise TypeError('unrelated')",
+            "@pytest.mark.xfail(True)\ndef test_bad(): assert False",
+            "@pytest.mark.xfail(False, reason='fixed')\ndef test_bad(): assert False",
+            "@pytest.mark.xfail\ndef test_bad(unavailable): assert False",
+            "@pytest.fixture\ndef fx():\n yield 1\n assert False\n@pytest.mark.xfail\ndef test_bad(fx): assert False",
+            "@pytest.mark.parametrize('n',[pytest.param(1,2)])\ndef test_bad(n): pass",
+            "@pytest.mark.parametrize('n',[pytest.param(1, marks=lambda x:x)])\ndef test_bad(n): pass",
+            "def test_bad():\n with pytest.raises(Exception): pytest.fail('must propagate')",
+            "def test_bad():\n with pytest.raises(ValueError) as e: raise ValueError('wrong')\n e.match('ok')",
+            "def test_bad(): raise SystemExit(0)\ndef test_ok(): pass",
+            "@pytest.fixture\ndef fx():\n yield\n pytest.skip('late')\ndef test_bad(fx): assert False\ndef test_ok(): pass",
+            "def teardown_function(): pytest.xfail('late')\ndef test_bad(): assert False",
+        ]:
+            with self.subTest(body=body):
+                self.write("test_red.py", "import pytest\n" + body)
+                self.cli("--builtin", "pytest", "test_red.py", code=1)
+
+    def test_pytest_method_lifecycle_and_attribute_restoration(self):
+        self.write("test_hooks.py", """
+import pytest
+
+class Account:
+    amount = 100
+
+events = []
+class TestAccount:
+    def setup_method(self, method):
+        self.current = method.__name__
+        events.append("setup")
+    def teardown_method(self):
+        assert Account.amount == 100
+        events.append("down")
+    @pytest.mark.parametrize("i", [0,1])
+    def test_charge(self, i, monkeypatch):
+        assert self.current == "test_charge" and Account.amount == 100
+        monkeypatch.delattr(Account, "amount")
+        monkeypatch.delattr(Account, "amount", raising=False)
+        assert not hasattr(Account, "amount")
+        events.append(i)
+
+def test_order():
+    assert events == ["setup", 0, "down", "setup", 1, "down"]
+""")
+        self.cli("--builtin", "pytest", "test_hooks.py")
+        self.write("test_error.py", """
+class TestError:
+    def teardown_method(self, method):
+        raise ValueError(method.__name__)
+    def test_first(self): pass
+""")
+        self.assertIn("ValueError: test_first", self.cli("--builtin", "pytest", "test_error.py", code=1).stdout)
+
+    def test_pytest_class_and_static_methods_are_collected_with_their_marks(self):
+        self.write("test_methods.py", """
+import pytest
+class TestChecks:
+    @classmethod
+    def test_red(cls):
+        assert False, "must run"
+    @pytest.mark.parametrize("n", [1, 2])
+    @classmethod
+    def test_class(cls, n):
+        assert cls is TestChecks and n > 0
+    @staticmethod
+    @pytest.mark.parametrize("n", [3, 4])
+    def test_static(n):
+        assert n >= 3
+    @pytest.mark.skip
+    @classmethod
+    def test_skipped(cls):
+        assert False
+    @pytest.mark.xfail(strict=True)
+    @staticmethod
+    def test_expected():
+        assert False
+def test_plain(): pass
+""")
+        [row] = self.report("--builtin", "pytest", code=1)["results"]
+        [attempt] = row["attempts"]
+        self.assertIn("FAIL test_methods.py::TestChecks::test_red", attempt["stderr"])
+        self.assertIn("5 passed, 1 failed, 1 skipped, 1 xfailed, 0 xpassed", attempt["stdout"])
+        self.cli("--builtin", "pytest", "test_methods.py::TestChecks::test_class[2]")
+
+    def test_pytest_empty_parameters_and_duplicate_ids_stay_visible_and_selectable(self):
+        self.write("test_ids.py", """
+import pytest
+@pytest.mark.parametrize("value,", [(1,), (2,), (3,)], ids=["row", "row0", "row"])
+def test_values(value):
+    assert value != 3
+@pytest.mark.parametrize("n", [1, 1])
+def test_duplicate(n):
+    assert n == 1
+@pytest.mark.parametrize("item", [])
+def test_empty(item):
+    assert False
+""")
+        [row] = self.report("--builtin", "pytest", code=1)["results"]
+        [attempt] = row["attempts"]
+        self.assertIn("FAIL test_ids.py::test_values[row2]", attempt["stderr"])
+        self.assertIn("PASS test_ids.py::test_duplicate[1_0]", attempt["stdout"])
+        self.assertIn("SKIP test_ids.py::test_empty[NOTSET]", attempt["stdout"])
+        self.assertIn("4 passed, 1 failed, 1 skipped", attempt["stdout"])
+        self.cli("--builtin", "pytest", "test_ids.py::test_values[row1]")
+        self.cli("--builtin", "pytest", "test_ids.py::test_values[row2]", code=1)
 
     def test_compiled_standalones(self):
         names = ["ledger.test.c", "ledger_test.cpp", "ledger_spec.cpp", "ledger.test.mjs"]

@@ -4,20 +4,40 @@ priv fn child_environment() -> Vec<str> needs { std.sys.Env } {
     let env: Vec<str> = []
     for pair in std.sys.Env.vars() {
         let key = pair.0
-        if key == "THERANOS_ACTIVE" || key.starts_with("BLOOD_PROF") { continue }
+        if key == "THERANOS_ACTIVE" || key == "_THERANOS_COMPLETE" || key.starts_with("BLOOD_PROF") { continue }
         env.push("$key=${pair.1}")
     }
     env.push("THERANOS_ACTIVE=1")
     env
 }
 
-priv fn command(check: Check, argv: Vec<str>, env: Vec<str>) -> std.sys.Command {
+priv fn command(check: Check, argv: Vec<str>, env: Vec<str>, marker: str) -> std.sys.Command {
     let cmd = std.sys.command(argv[0].clone())
     for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i].clone()) }
     std.sys.in_dir(mut cmd, check.cwd)
     std.sys.timeout(mut cmd, check.timeout_ms * 1_000_000)
-    cmd.env = .Some(env.clone())
+    let vars = env.clone()
+    if !marker.is_empty() { vars.push("_THERANOS_COMPLETE=$marker") }
+    cmd.env = .Some(vars)
     cmd
+}
+
+// Consume the marker on every attempt, including failures. A prior run may
+// never vouch for a later repetition or a counterexample probe.
+priv fn check_completion(mut attempt: Attempt, completion: Completion)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if completion.path.is_empty() { return }
+    let complete = completion.optional
+    if std.sys.Fs.exists(completion.path)? {
+        complete = false
+        if (try std.sys.Fs.read_regular_bounded_nofollow(completion.path, 2)) is .Ok(bytes) {
+            complete = (bytes.to_str() ?? "") == "ok"
+        }
+        std.sys.Fs.remove(completion.path)?
+    }
+    if !complete && attempt.status == .Pass && attempt.exit == .Some(0) {
+        failure(mut attempt, .Error, "built-in runner exited before completing the test suite")
+    }
 }
 
 // Build each standalone native test binary once. A compiler failure belongs
@@ -28,7 +48,7 @@ priv fn build_files(mut report: Report, mut work: Vec<Work>, env: Vec<str>, star
     let slots: Vec<u64> = []
     for i in start..end {
         if work[i].build.is_empty() { continue }
-        commands.push(command(report.results[i].check, work[i].build, env))
+        commands.push(command(report.results[i].check, work[i].build, env, ""))
         slots.push(i)
     }
     let builds = if commands.is_empty() { [] } else { std.sys.run_capture_batch(commands, report.jobs)? }
@@ -62,13 +82,13 @@ priv fn run_checks(mut report: Report, work: Vec<Work>, env: Vec<str>, start: u6
     for i in start..end {
         if !report.results[i].attempts.is_empty() { continue }
         let check = report.results[i].check
-        if work[i].input.is_some() && !available(command(check, work[i].run, env)) {
+        if work[i].input.is_some() && !available(command(check, work[i].run, env, "")) {
             report.results[i].attempts.push(Attempt {
                 status: .Error, reason: "could not start ${work[i].run[0]} (check PATH and cwd)",
             })
             continue
         }
-        let cmd = command(check, with_input(work[i]), env)
+        let cmd = command(check, with_input(work[i]), env, work[i].completion.path)
         if check.framework == "blood" && report.repeat > 1 {
             // Repeated tests must actually run, even when Blood has a cached verdict.
             let fresh = [entry.clone() for entry in env if !entry.starts_with("BLOOD_NO_VERDICT_CACHE=")]
@@ -87,6 +107,7 @@ priv fn run_checks(mut report: Report, work: Vec<Work>, env: Vec<str>, start: u6
             let i = slots[n]
             let check = report.results[i].check
             let attempt = inspect_output(batch[n], check.expected, commands[n], check.timeout_ms)
+            check_completion(mut attempt, work[i].completion)?
             if check.reference is .Some(ref_index) { compare_reference(mut attempt, report.results[ref_index], round) }
             if check.framework == "unittest" && attempt.status == .Pass && attempt.stderr.contains("Ran 0 tests") {
                 failure(mut attempt, .Fail, "unittest collected zero tests")

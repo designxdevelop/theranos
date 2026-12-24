@@ -6,7 +6,7 @@ set -eu
 die() { printf 'theranos: %s\n' "$*" >&2; exit 1; }
 
 install_theranos() {
-  version=0.1.0
+  version=0.1.1
   base="https://github.com/designxdevelop/theranos/releases/download/v$version"
   dest=${THERANOS_INSTALL_DIR:-"$HOME/.local/bin"}
   case "$dest" in

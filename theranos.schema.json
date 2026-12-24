@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/designxdevelop/theranos/v0.1.0/theranos.schema.json",
+  "$id": "https://raw.githubusercontent.com/designxdevelop/theranos/v0.1.1/theranos.schema.json",
   "title": "Theranos test manifest",
   "description": "Run independent suites or compare programs using shared samples.",
   "type": "object",
