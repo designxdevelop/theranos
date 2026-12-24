@@ -1206,6 +1206,59 @@ def test_empty(item):
         self.cli("--builtin", "pytest", "test_ids.py::test_values[row1]")
         self.cli("--builtin", "pytest", "test_ids.py::test_values[row2]", code=1)
 
+    def test_pytest_parameter_ids_match_native_selectors(self):
+        self.write("test_ids.py", r'''
+import enum, pytest, re
+class State(enum.Enum):
+    OPEN = 1
+def helper(): pass
+@pytest.mark.parametrize("v", [
+    "2.4", b"2.4", "\t\n\rΩ🩸\\", b"\t\xff\\", helper, ValueError,
+    re.compile(r"\d+"), State.OPEN, 1+2j, {"value": 1},
+    pytest.param(17, id="line\nbreak"),
+])
+def test_item(v): assert v != b"2.4"
+@pytest.mark.parametrize("x", [0, 1, 2], ids=[None, "one\t", b"two"])
+def test_names(x): pass
+@pytest.mark.parametrize("x", [0, 1], ids=lambda x: None if not x else "café")
+def test_callable(x): pass
+@pytest.mark.parametrize("left", [1, 2])
+class TestGrid:
+    @pytest.mark.parametrize("right", [3, 4])
+    def test_cells(self, left, right): pass
+''')
+        [row] = self.report("--builtin", "pytest", code=1)["results"]
+        [attempt] = row["attempts"]
+        self.assertIn("FAIL test_ids.py::test_item[2.4_1]", attempt["stderr"])
+        names = {
+            "test_item": ["2.4_0", "\\t\\n\\r\\u03a9\\U0001fa78\\\\", "\\t\\xff\\",
+                          "helper", "ValueError", r"\\d+", "State.OPEN", "(1+2j)", "v9", r"line\nbreak"],
+            "test_names": ["0", r"one\t", "two"],
+            "test_callable": ["0", r"caf\xe9"],
+            "TestGrid::test_cells": ["3-1", "3-2", "4-1", "4-2"],
+        }
+        lines = [f"PASS test_ids.py::{name}[{label}]" for name, labels in names.items() for label in labels]
+        self.assertEqual(attempt["stdout"].splitlines()[:-1], lines)
+        self.cli("--builtin", "pytest", r"test_ids.py::test_item[line\nbreak]")
+        self.cli("--builtin", "pytest", "test_ids.py::TestGrid::test_cells[4-2]")
+        self.cli("--builtin", "pytest", "test_ids.py::test_item[2.4_1]", code=1)
+
+    def test_pytest_parameter_id_lists_validate_lengths_and_iterators(self):
+        self.write("test_labels.py", """
+import pytest
+@pytest.mark.parametrize("i", [10, 20], ids=(name for name in ["first"]))
+def test_generator(i): pass
+@pytest.mark.parametrize("i", [12], ids=[])
+def test_empty(i): pass
+""")
+        self.cli("--builtin", "pytest", "test_labels.py::test_generator[first]")
+        self.cli("--builtin", "pytest", "test_labels.py::test_generator[20]")
+        self.cli("--builtin", "pytest", "test_labels.py::test_empty[12]")
+        for ids in ("['short']", "[None, {}]"):
+            self.write("test_labels.py", f"import pytest\n@pytest.mark.parametrize('i', [0, 1], ids={ids})\n"
+                       "def test_bad(i): pass\n")
+            self.cli("--builtin", "pytest", code=1)
+
     def test_compiled_standalones(self):
         names = ["ledger.test.c", "ledger_test.cpp", "ledger_spec.cpp", "ledger.test.mjs"]
         for compiler, file in [

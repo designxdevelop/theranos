@@ -6,6 +6,7 @@ priv const PY_RUNNER: str = r##"
 import asyncio, contextlib, importlib.util, inspect, io, itertools, math, os, re
 import sys, tempfile, traceback, types, unittest
 from collections import Counter, namedtuple
+from enum import Enum
 from pathlib import Path
 
 HINT = 'Use --native with pytest installed, or try --fetch.'
@@ -114,6 +115,18 @@ def param(*values, id=None, marks=()):
     return Parameter(values, id, tuple(result))
 pytest.param = param
 
+def parameter_id(value):
+    # pytest selectors keep control characters and Unicode on a single ASCII
+    # line. A literal backslash is doubled for text but preserved for bytes.
+    if isinstance(value, re.Pattern): value = value.pattern
+    if isinstance(value, str): return value.encode('unicode_escape').decode('ascii')
+    if isinstance(value, bytes):
+        return ''.join(chr(b) if 32 <= b < 127 else chr(b).encode('unicode_escape').decode('ascii')
+                       for b in value)
+    if value is None or isinstance(value, (int, float, complex, Enum)): return str(value)
+    name = getattr(value, '__name__', None)
+    return name if isinstance(name, str) else None
+
 def disambiguate(rows):
     # Preserve explicit IDs like row0 when numbering duplicate "row" IDs.
     counts = Counter(row.id for row in rows)
@@ -133,6 +146,7 @@ class Mark:
         names = [n.strip() for n in argnames.split(',') if n.strip()] if isinstance(argnames,str) else list(argnames)
         if not names or len(names) != len(set(names)) or not all(names): raise ValueError('Invalid parameter names')
         scalar = len(names) == 1 and isinstance(argnames,str) and not argnames.rstrip().endswith(',')
+        labels = iter(ids) if ids is not None and not callable(ids) else None
         rows = []
         for i,row in enumerate(argvalues):
             if isinstance(row, Parameter):
@@ -141,17 +155,24 @@ class Mark:
                 vals = [row] if scalar else list(row)
                 label, marks = None, ()
             if len(vals) != len(names): raise ValueError('parametrize: wrong row length')
-            if label is None and ids is not None and not callable(ids): label = ids[i]
+            # An explicit pytest.param id takes precedence but still consumes
+            # its position in ids. An iterator may supply fewer ids than rows.
+            if labels is not None:
+                supplied = next(labels, None)
+                if label is None: label = supplied
+            if label is not None:
+                label = parameter_id(label)
+                if label is None: raise TypeError(f'Unsupported parameter id at index {i}')
             if label is None:
                 parts = []
                 for name,v in zip(names,vals):
                     part = ids(v) if callable(ids) else None
-                    if part is None:
-                        part = str(v) if isinstance(v,(str,int,float)) or v is None else name+str(i)
-                    parts.append(str(part))
+                    if part is not None: part = parameter_id(part)
+                    if part is None: part = parameter_id(v)
+                    parts.append(part if part is not None else name+str(i))
                 label = '-'.join(parts)
-            rows.append(Parameter(dict(zip(names,vals)), str(label), marks))
-        if ids is not None and not callable(ids) and len(ids) != len(rows):
+            rows.append(Parameter(dict(zip(names,vals)), label, marks))
+        if labels is not None and hasattr(ids, '__len__') and len(ids) not in (0, len(rows)):
             raise ValueError('parametrize: wrong number of ids')
         if not rows:
             rows.append(Parameter(dict.fromkeys(names), 'NOTSET', (self.skip('empty parameter set'),)))
@@ -482,7 +503,7 @@ for file,selected in collect(files):
         counts['xfailed'] += len(outcome.expectedFailures)
         counts['passed'] += max(0, outcome.testsRun - failures - len(outcome.skipped) - len(outcome.expectedFailures))
     for name,info,cls in tests(mod):
-        groups = getattr(cls,'_params',[]) + getattr(info,'_params',[])
+        groups = getattr(info,'_params',[]) + getattr(cls,'_params',[])
         for rows in itertools.product(*groups):
             case = name + ('['+'-'.join(row.id for row in rows)+']' if rows else '')
             if selected and selected not in (name,case) and not name.startswith(selected+'::'): continue

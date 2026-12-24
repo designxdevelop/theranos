@@ -115,7 +115,7 @@ For example, if that comparison works for your project, you can use `"test": "th
 
 ### Compatibility checks
 
-[CI](https://github.com/designxdevelop/theranos/actions/workflows/verify.yml) compares the packaged Linux x86-64 executable with Mocha and pytest on three upstream suites. The [comparison script](tests/upstream.py) checks the source archives by SHA-256 and runs the bundled engines without Mocha or pytest. Then it changes one assertion in each temporary checkout, checks that both runners catch the same failure and restores the original files for a final run.
+[CI](https://github.com/designxdevelop/theranos/actions/workflows/verify.yml) compares the packaged Linux x86-64 executable with Mocha and pytest on three upstream suites. The [comparison script](tests/upstream.py) checks the source archives by SHA-256 and runs the bundled engines without Mocha or pytest. It compares all 27,272 test names and outcomes, including pytest parameter IDs. Then it breaks one assertion in each temporary checkout, checks that both runners point to the same line and restores the files for a final comparison.
 
 | Upstream suite | Native runner | Passing on Linux, both engines | Deliberate failure, both engines |
 | --- | --- | ---: | --- |
@@ -162,7 +162,7 @@ Choose at most one mode. Theranos never downloads a missing framework by default
 | Built-in support | Scope |
 | --- | --- |
 | Jest, Vitest, Mocha, Bun test | Node 22.18+ or 24+. Suites, hooks, async tests, table cases, name filters, quoted Mocha globs, common matchers, assertion counts, function mocks, global stubs and method spies. TypeScript uses Node’s type stripping. |
-| pytest-style tests | Python 3.9+. Assertions, async tests, function-scoped fixtures, function and method hooks, `tmp_path`, `monkeypatch`, `capsys`, `parametrize`, `pytest.param`, `raises`, `approx`, skips, `xfail`, `-k`, `-q` and basic unittest cases. |
+| pytest-style tests | Python 3.9+. Assertions, async tests, function-scoped fixtures, function and method hooks, `tmp_path`, `monkeypatch`, `capsys`, `parametrize`, `pytest.param`, selection by parameter ID, `raises`, `approx`, skips, `xfail`, `-k`, `-q` and basic unittest cases. |
 | C and C++ | A C11 or C++17 compiler. Standalone builds get `theranos.h` and common GoogleTest, Catch2 and doctest macros. |
 
 The compatibility code is a subset. The JS runner shares one process across files and uses Node module resolution with support for relative extensionless imports. It doesn’t load framework config, Vite plugins or `.env` files. Use native tools for JSX, module mocking and per-file isolation. Python plugins, `conftest.py`, project-level pytest settings and broader fixture scopes need pytest. Keep framework packages if you rely on their TypeScript declarations. For real C++ libraries, pass compiler/linker flags to `theranos --native cpp …` or use CTest.

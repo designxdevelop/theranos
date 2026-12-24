@@ -107,6 +107,36 @@ def compare_mocha(project, cwd, env, binary, failure):
     return stats["passes"], stats["pending"]
 
 
+def compare_python_cases(suite, cwd, env, binary, failure):
+    # The full list is several MiB. Capture stdout from the clean interpreter
+    # before the CLI's report size limit, without changing the test sources.
+    recorder = cwd.parent / "recorder"
+    recorder.mkdir(exist_ok=True)
+    wrapper = recorder / "python3"
+    wrapper.write_text('#!/bin/sh\nexec "$INTERPRETER" "$@" > "$CASE_LOG"\n')
+    wrapper.chmod(0o755)
+    log = recorder / "cases.txt"
+    observed = dict(env, INTERPRETER=shutil.which("python3", path=env["PATH"]), CASE_LOG=str(log),
+                    PATH=str(recorder) + os.pathsep + env["PATH"])
+    attempt = builtin(binary, cwd, observed, ["pytest", "tests"], failure)
+    actual = Counter(line for line in log.read_text().splitlines() if line.startswith(("PASS ", "SKIP ")))
+    actual.update(line for line in attempt["stderr"].splitlines() if line.startswith("FAIL "))
+
+    expected = Counter()
+    for case in suite.findall("testcase"):
+        package, module, *classes = case.get("classname").split(".")
+        assert package == "tests"
+        name = "::".join([module + ".py", *classes, case.get("name")])
+        if case.find("failure") is not None:
+            expected[f"FAIL {name}"] += 1
+        elif (skip := case.find("skipped")) is not None:
+            expected[f"SKIP {name} {skip.get('message')}"] += 1
+        else:
+            expected[f"PASS {name}"] += 1
+    assert expected.total() == int(suite.get("tests"))
+    assert actual == expected, ((expected - actual).most_common(3), (actual - expected).most_common(3))
+
+
 def compare_pytest(project, cwd, env, binary, failure):
     # Prefer the source under test over the copy of packaging in pytest's dependencies.
     common = str(cwd / "src") + os.pathsep
@@ -133,16 +163,7 @@ def compare_pytest(project, cwd, env, binary, failure):
         [case] = suite.findall("testcase[failure]")
         assert f"{failure[0]}:{failure[1]}:" in case.find("failure").text
         assert f"FAIL {Path(failure[0]).name}::{case.get('name')}" in attempt["stderr"]
-    else:
-        # Check per-module counts as well: an omitted file and a duplicate
-        # with the same number of tests would pass an aggregate-only check.
-        expected = Counter(case.get("classname").split(".")[1] for case in suite.findall("testcase"))
-        actual = {}
-        for file in sorted((cwd / "tests").glob("test_*.py")):
-            single = builtin(binary, cwd, bundled, ["pytest", "-q", str(file)], None)
-            summary = single["stdout"].splitlines()[-1]
-            actual[file.stem] = sum(int(n) for n in re.findall(r"(\d+) (?:passed|skipped)\b", summary))
-        assert actual == expected, (expected, actual)
+    compare_python_cases(suite, cwd, bundled, binary, failure)
     return passed, skipped
 
 
@@ -170,7 +191,8 @@ def compare(project, root, args, env):
             file.write_bytes(original)
         passed, skipped = compare_suite(project, cwd, env, args.binary, failure)
         detail = f", 1 failed at {project.file}:{line}" if failure else ""
-        print(f"{project.directory} {stage}: both runners {passed} passed, {skipped} skipped{detail}", flush=True)
+        print(f"{project.directory} {stage}: both runners {passed} passed, {skipped} skipped{detail}; "
+              f"{project.tests} matching test names and outcomes", flush=True)
 
 
 def main():
