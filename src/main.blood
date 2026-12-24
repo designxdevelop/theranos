@@ -1,0 +1,95 @@
+namespace theranos
+
+priv const VERSION: str = "0.1.0"
+
+priv struct Problem {
+    message: str,
+}
+
+priv fn problem(move message: str) -> Problem {
+    Problem { message }
+}
+
+priv fn dispatch(input: Input) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { Problem, std.sys.IoError } {
+    let opts = input.options
+    let call = invocation(opts)?
+    if input.direct && !(call.action is .List | .Doctor | .Test) { fail problem("unexpected --; see theranos --help") }
+    if call.action == .Types {
+        std.sys.Stdio.write_out(type_listing(opts.json))?
+        return 0
+    }
+    if call.action == .Frameworks {
+        std.sys.Stdio.write_out(framework_listing(opts.json))?
+        return 0
+    }
+    if call.action == .Init {
+        let path = init_project(call.path)?
+        write_console(clean("Created $path. Review the commands with theranos list.\n"), false, false)?
+        return 0
+    }
+    if call.action is .List | .Doctor {
+        let plan = make_plan(input, call)?
+        if call.action == .Doctor { return diagnose(plan, opts.json)? }
+        // A saved plan is often posted with a bug report. Treat inline input
+        // just like the run report, including an explicitly empty string.
+        for check in mut plan.checks {
+            if check.stdin is .Some(text) { check.stdin_bytes = .Some(text.len()) }
+            check.stdin = .None
+        }
+        let text = if opts.json { std.json.encode_pretty(plan) } else { list_checks(plan) }
+        write_console("$text\n", opts.json, false)?
+        return 0
+    }
+    if std.sys.Env.var("THERANOS_ACTIVE") == .Some("1") {
+        fail problem("recursive test run stopped; check whether a test script calls theranos")
+    }
+    let color = !opts.no_color && std.sys.Stdio.is_tty(1) && std.sys.Env.var("NO_COLOR").is_none()
+        && std.sys.Env.var("TERM") != .Some("dumb")
+    if opts.watch { return watch(input, call, color)? }
+    run_once(input, call, color)?
+}
+
+priv fn run_once(input: Input, call: Invocation, color: bool) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs }
+    fails { Problem, std.sys.IoError } {
+    let opts = input.options
+    let plan = make_plan(input, call)?
+    validate_destinations(plan, opts)?
+    if !opts.json { write_console(banner(plan, opts, color), false, opts.github)? }
+    let report = execute_plan(plan, opts)?
+    if report.failed > 0 { locate_failures(mut report) }
+    if opts.json {
+        write_console(std.json.encode(report), true, opts.github)?
+        std.sys.Stdio.write_out("\n")?
+    } else {
+        write_console(terminal(report, opts.verbose, color), false, opts.github)?
+    }
+    if opts.github { annotate(report) }
+    save_reports(report, opts)?
+    if report.failed == 0 { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let args = std.os.args()
+    if !args.is_empty() && args[0] == "exec" {
+        provide { std.sys.ProcSys } { return passthrough(args) }
+    }
+    let input = parse_args(args) catch {
+        usage => return cli.report(move usage),
+    }
+    let message = try {
+        return dispatch(input)?
+    } catch {
+        Problem { message } => message,
+        std.sys.IoError { kind, path } => {
+            if path.is_empty() { kind.message() } else { "$path: ${kind.message()}" }
+        },
+    }
+    let text = "theranos: ${clean(message)}"
+    if input.options.github || std.sys.Env.var("GITHUB_ACTIONS") == .Some("true") {
+        std.sys.Stdio.eprintln(safe_actions_log(text).trim_end())
+    } else { std.sys.Stdio.eprintln(text) }
+    2
+}

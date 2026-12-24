@@ -1,0 +1,36 @@
+namespace ledger
+
+// These are ordinary Blood tests. The label lets Theranos select a family
+// through Blood's native -k filter, including the direction of the contract.
+test "[A+] a deposit keeps every cent" {
+    assert deposit(125) == .Some(125)
+}
+
+test "[A-] imaginary funding is rejected" {
+    assert parse_amount("unicorn").is_none()
+}
+
+test "[B+] the upper bound is inclusive" {
+    assert deposit(10_000) == .Some(10_000)
+}
+
+test "[B-] one cent above the limit" {
+    assert deposit(10_001).is_none()
+}
+
+test "[AB+] text and integer deposits agree" {
+    assert parse_amount("250") == deposit(250)
+}
+
+test "[AB-] both interfaces reject a negative deposit" {
+    assert deposit(-1).is_none()
+    assert parse_amount("-1") == deposit(-1)
+}
+
+test "[O+] the ledger takes deposits" {
+    assert deposit(1).is_some()
+}
+
+test "[O-] a blank balance is invalid" {
+    assert parse_amount("").is_none()
+}

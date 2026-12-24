@@ -1,0 +1,77 @@
+namespace theranos
+
+// Only injected for standalone source builds. This is deliberately small:
+// features outside this subset produce compiler errors, never no-op macros.
+priv const C_TEST_HEADER: str = r##"
+#ifndef THERANOS_TEST_HEADER
+#define THERANOS_TEST_HEADER
+#include <stdio.h>
+#include <string.h>
+#include <math.h>
+#include <stdlib.h>
+
+typedef struct th_case {
+    const char *name;
+    void (*run)(void);
+    struct th_case *next;
+} th_case;
+static th_case *th_first, *th_last;
+static int th_errors;
+static void th_register(th_case *item) {
+    if (th_last) th_last->next = item;
+    else th_first = item;
+    th_last = item;
+}
+#define TH_JOIN_(a,b) a##b
+#define TH_JOIN(a,b) TH_JOIN_(a,b)
+#define TH_CASE(label,id) \
+    static void TH_JOIN(th_run_,id)(void); \
+    static th_case TH_JOIN(th_case_,id) = {label, TH_JOIN(th_run_,id), NULL}; \
+    static void __attribute__((constructor)) TH_JOIN(th_init_,id)(void) { \
+        th_register(&TH_JOIN(th_case_,id)); \
+    } \
+    static void TH_JOIN(th_run_,id)(void)
+#define TH_TEST1(name) TH_CASE(#name,__COUNTER__)
+#define TH_TEST2(suite,name) TH_CASE(#suite "." #name,__COUNTER__)
+#define TH_CHOOSE(_1,_2,selected,...) selected
+#define TEST(...) TH_CHOOSE(__VA_ARGS__,TH_TEST2,TH_TEST1,unused)(__VA_ARGS__)
+#define TEST_CASE(name,...) TH_CASE(name,__COUNTER__)
+#define TH_VERIFY(cond,on_error) do { if (!(cond)) { \
+    fprintf(stderr,"%s:%d: assertion failed: %s\n",__FILE__,__LINE__,#cond); \
+    ++th_errors; on_error; \
+} } while (0)
+#define CHECK(...) TH_VERIFY((__VA_ARGS__),(void)0)
+#define REQUIRE(...) TH_VERIFY((__VA_ARGS__),return)
+#define CHECK_FALSE(...) CHECK(!(__VA_ARGS__))
+#define REQUIRE_FALSE(...) REQUIRE(!(__VA_ARGS__))
+#define EXPECT_TRUE(x) CHECK(x)
+#define EXPECT_FALSE(x) CHECK_FALSE(x)
+#define EXPECT_EQ(x,y) CHECK((x)==(y))
+#define EXPECT_NE(x,y) CHECK((x)!=(y))
+#define EXPECT_LT(x,y) CHECK((x)<(y))
+#define EXPECT_LE(x,y) CHECK((x)<=(y))
+#define EXPECT_GT(x,y) CHECK((x)>(y))
+#define EXPECT_GE(x,y) CHECK((x)>=(y))
+#define EXPECT_STREQ(x,y) CHECK(strcmp((x),(y))==0)
+#define EXPECT_NEAR(x,y,d) CHECK(fabs((double)(x)-(double)(y))<=(d))
+#define ASSERT_TRUE(x) REQUIRE(x)
+#define ASSERT_FALSE(x) REQUIRE_FALSE(x)
+#define ASSERT_EQ(x,y) REQUIRE((x)==(y))
+#define ASSERT_NE(x,y) REQUIRE((x)!=(y))
+#define ASSERT_LT(x,y) REQUIRE((x)<(y))
+#define ASSERT_LE(x,y) REQUIRE((x)<=(y))
+#define ASSERT_GT(x,y) REQUIRE((x)>(y))
+#define ASSERT_GE(x,y) REQUIRE((x)>=(y))
+#define ASSERT_STREQ(x,y) REQUIRE(strcmp((x),(y))==0)
+#define ASSERT_NEAR(x,y,d) REQUIRE(fabs((double)(x)-(double)(y))<=(d))
+int main(void) {
+    if (!th_first) { fputs("No tests registered\n",stderr); return 2; }
+    for (th_case *item = th_first; item; item = item->next) {
+        int before = th_errors;
+        item->run();
+        printf("%s %s\n",before == th_errors ? "PASS" : "FAIL",item->name);
+    }
+    return th_errors ? 1 : 0;
+}
+#endif
+"##

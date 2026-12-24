@@ -1,0 +1,21 @@
+namespace cents
+
+pub fn sum(entries: Vec<str>) -> i64 fails { std.Malformed, std.Overflow } {
+    let total = 0i64
+    for entry in entries {
+        if entry.starts_with("+") { fail std.Malformed { at: 0 } }
+        total = std.i64.checked_add(total, std.num.parse_i64(entry)?)?
+    }
+    total
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let total = sum(std.os.args()) catch {
+        std.Malformed { .. } | std.Overflow {} => {
+            std.sys.Stdio.eprintln("expected integer cents")
+            return 2
+        },
+    }
+    std.sys.Stdio.write_out("$total\n") catch { std.sys.IoError { .. } => return 1 }
+    0
+}

@@ -1,0 +1,14 @@
+{
+  "$schema": "../../theranos.schema.json",
+  "name": "A suspiciously small batch",
+  "panels": [{
+    "name": "Batch size",
+    "reference": "Python",
+    "targets": [
+      { "name": "Python", "run": ["python3", "-c", "import sys; print(int(sys.argv[1]))"] },
+      { "name": "JavaScript", "run": ["node", "-e", "console.log(Uint8Array.of(Number(process.argv[1]))[0])", "--"] }
+    ],
+    "samples": [{ "name": "Small batch", "args": ["12"], "stdout": "12" }],
+    "generate": { "seed": 42, "count": 8, "args": [{ "min": 0, "max": 1024 }] }
+  }]
+}

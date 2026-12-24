@@ -1,0 +1,31 @@
+{
+  "$schema": "./theranos.schema.json",
+  "name": "One drop",
+  "panels": [
+    {
+      "name": "Ledger",
+      "targets": [
+        { "name": "Python", "run": ["python3", "examples/ledger/sum.py"] },
+        { "name": "JavaScript", "run": ["node", "examples/ledger/sum.mjs"] }
+      ],
+      "samples": [
+        { "name": "Seed round", "args": ["1000", "250"], "stdout": "1250" },
+        { "name": "Refund", "args": ["300", "-125"], "stdout": "175" },
+        { "name": "Actual revenue", "args": ["50000", "-50000"], "stdout": "0" },
+        { "name": "The missing cent", "args": ["9007199254740992", "1"], "boundary": true, "stdout": "9007199254740993" },
+        { "name": "Reject imaginary funding", "args": ["unicorn"], "exit": 2, "stdout": "", "stderr": "expected integer cents" }
+      ]
+    },
+    {
+      "name": "Independent audit",
+      "reference": "Python",
+      "targets": [
+        { "name": "Python", "run": ["python3", "examples/ledger/sum.py"] },
+        { "name": "JavaScript", "run": ["node", "examples/ledger/sum.mjs"] }
+      ],
+      "samples": [
+        { "name": "Compare a large balance", "args": ["100000000000000000000", "-2", "31"] }
+      ]
+    }
+  ]
+}

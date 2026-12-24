@@ -1,0 +1,168 @@
+namespace theranos
+
+priv struct Work {
+    build: Vec<str> = [],
+    run: Vec<str>,
+    input: Option<str> = .None,
+    stdin_bytes: Option<u64> = .None,
+    reuse: Option<u64> = .None,
+    build_error: Option<Attempt> = .None,
+}
+
+// Snapshot bytes once, then open a fresh read descriptor for every process,
+// including repeats. The batch API does not expose stdin redirection. The
+// fixed POSIX script below receives only separate argv values; the contents
+// of the file, the paths and the command never become shell source.
+priv const MAX_INPUT: u64 = 16 * 1024 * 1024
+
+priv fn prepare_input(mut work: Vec<Work>, plan: Plan, opts: Options, tmp: str)
+    needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    if opts.input is .Some(file) {
+        let bytes = if file == "-" { std.sys.Stdio.read_all_bytes(MAX_INPUT)? }
+            else { std.sys.Fs.read_regular_bounded(file, MAX_INPUT)? }
+        let path = "$tmp/stdin"
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+        for item in mut work {
+            item.input = .Some(path.clone())
+            item.stdin_bytes = .Some(bytes.len())
+        }
+        return
+    }
+    for i in 0..plan.checks.len() {
+        if plan.checks[i].stdin is .Some(text) {
+            if text.len() > MAX_INPUT { fail problem("inline stdin exceeds 16 MiB") }
+            let path = "$tmp/stdin-$i"
+            std.sys.Fs.write_atomic(path, text)?
+            work[i].input = .Some(path.clone())
+            work[i].stdin_bytes = .Some(text.len())
+        }
+    }
+}
+
+priv fn with_input(work: Work) -> Vec<str> {
+    if work.input is .Some(file) {
+        let args: Vec<str> = ["/bin/sh", "-c", r#"exec "$@" < "$0""#, file.clone()]
+        args.append_cloned(work.run)
+        return args
+    }
+    work.run.clone()
+}
+
+priv fn temporary_command(check: Check, tmp: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let package = fetch_package(check.framework)
+    let python = check.framework == "pytest" || check.framework == "nose2"
+    let run: Vec<str> = if python {
+        ["uv", "run", "--isolated", "--no-project", "--with", package, "--", "python"]
+    } else {
+        ["npm", "exec", "--yes", "--ignore-scripts", "--package=$package", "--",
+            "node", materialize(tmp, "launch.cjs", NPM_LAUNCH)?, materialize(tmp, "resolve.cjs", NPM_RESOLVE)?, package]
+    }
+    let first: u64 = if python { 1 } else { 0 }
+    for i in first..check.run.len() { run.push(check.run[i].clone()) }
+    run
+}
+
+priv fn materialize(root: str, name: str, data: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(root, name)
+    if !std.sys.Fs.exists(path)? {
+        std.sys.Fs.make_dir_all(path_parent(path))?
+        std.sys.Fs.write_atomic(path, data)?
+    }
+    path
+}
+
+priv fn builtin_command(check: Check, tmp: str) -> Vec<str>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let py = check.framework == "pytest"
+    let cmd: Vec<str> = if py {
+        [check.run[0].clone(), "-B", materialize(tmp, "runner.py", PY_RUNNER)?]
+    } else {
+        ["node", materialize(tmp, "runner.cjs", JS_RUNNER)?, check.framework.clone()]
+    }
+    let offset: u64 = if py { 3 } else if check.framework == "mocha" { 1 } else { 2 }
+    for i in offset..check.run.len() { cmd.push(check.run[i].clone()) }
+    cmd
+}
+
+priv const SWIFT_PACKAGE: str = r##"// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "Theranos",
+    platforms: [.macOS(.v13)],
+    targets: [.testTarget(name: "Spec")]
+)
+"##
+
+priv fn swift_command(check: Check, tmp: str, i: u64) -> Vec<str>
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if check.run.len() != 2 { fail problem("swift-file expects one .swift source file") }
+    let file = std.path.join(check.cwd, check.run[1])
+    let src = read_text(file)?
+    if !contains_any(src, ["import Testing", "import XCTest"]) { return check.run.clone() }
+    // SwiftPM provides native discovery for both XCTest and Swift Testing.
+    let dir = "$tmp/swift-$i"
+    let _ = materialize(dir, "Package.swift", SWIFT_PACKAGE)?
+    let _ = materialize(dir, "Tests/Spec/Spec.swift", src)?
+    ["swift", "test", "--package-path", dir]
+}
+
+priv fn compile_work(check: Check, tmp: str, i: u64) -> Work
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = "$tmp/test-$i"
+    let build = check.run.clone()
+    if check.framework == "go-bin" {
+        // go build requires flags before the package or list of source files.
+        build = ["go", "build", "-o", out.clone()]
+        build.append_move(check.run.slice(2, check.run.len()))
+    } else if check.framework == "rust" || check.framework == "rust-bin" {
+        if !(build.any { arg => arg.starts_with("--crate-name") }) {
+            build.push("--crate-name")
+            build.push("theranos_tests")
+        }
+        if !(build.any { arg => arg.starts_with("--edition") }) { build.push("--edition=2021") }
+    } else if check.engine == "builtin" {
+        let headers: Vec<str> = ["theranos.h", "gtest/gtest.h", "catch2/catch.hpp", "catch2/catch_test_macros.hpp", "doctest/doctest.h"]
+        for file in headers { let _ = materialize(tmp, "include/$file", C_TEST_HEADER)? }
+        build.push("-I$tmp/include")
+    }
+    if check.framework != "go-bin" {
+        build.push("-o")
+        build.push(out.clone())
+    }
+    let run: Vec<str> = [out]
+    run.append_cloned(check.binary_args)
+    Work { build, run }
+}
+
+priv fn prepare_work(plan: Plan, tmp: str) -> Vec<Work>
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let work: Vec<Work> = []
+    let builds: Map<str, u64> = Map.new()
+    for i in 0..plan.checks.len() {
+        let check = plan.checks[i]
+        let id = check.framework
+        if compiled(id) {
+            // Every sample of the same source/flags pair gets a fresh
+            // process. Share only the compiler output within this invocation.
+            let key = "${check.cwd}\0$id\0${check.engine}\0${check.timeout_ms}\0${std.json.encode(check.run)}"
+            if builds.lookup(key) is .Some(original) {
+                let run: Vec<str> = [work[original].run[0].clone()]
+                run.append_cloned(check.binary_args)
+                work.push(Work { run, reuse: .Some(original) })
+                continue
+            }
+            builds.insert(key.clone(), i)
+            work.push(compile_work(check, tmp, i)?)
+            continue
+        }
+        let run = match check.engine {
+            "swift" => swift_command(check, tmp, i)?,
+            "temporary" => temporary_command(check, tmp)?,
+            "builtin" => builtin_command(check, tmp)?,
+            _ => check.run.clone(),
+        }
+        if blood_results(check) { run.push("--json") }
+        work.push(Work { run })
+    }
+    work
+}

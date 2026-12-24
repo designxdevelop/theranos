@@ -1,0 +1,124 @@
+namespace theranos
+
+priv fn escape(text: str) -> str {
+    clean(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+priv fn seconds(ms: u64) -> str {
+    let digits = "${ms % 1000 + 1000}"
+    "${ms / 1000}.${digits[1..]}"
+}
+
+priv fn junit(report: Report) -> str {
+    let errors = 0u64
+    for result in report.results {
+        if result.status is .Error | .Timeout | .Blocked { errors += 1 }
+    }
+    let name = escape(report.name)
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- Theranos report -->\n"
+    out.push("<testsuite name=\"$name\" tests=\"${report.total}\" failures=\"${report.failed - errors}\" errors=\"$errors\" skipped=\"${report.skipped}\" time=\"${seconds(report.duration_ms)}\" timestamp=\"${escape(report.started_at)}\">\n")
+    for result in report.results {
+        let group = if result.check.panel.is_empty() { name } else { escape(result.check.panel) }
+        let test_name = if result.check.target.is_empty() { title(result.check) } else { "${result.check.name} / ${result.check.target}" }
+        let timing = if result.check.blood_test.is_empty() { " time=\"${seconds(result.duration_ms)}\"" } else { "" }
+        let location = if result.location is .Some(loc) { " file=\"${escape(loc.file)}\" line=\"${loc.line}\"" } else { "" }
+        out.push("  <testcase name=\"${escape(test_name)}\" classname=\"$group\"$timing$location>\n")
+        let info = ""
+        let stdout = ""
+        let stderr = ""
+        for i in 0..result.attempts.len() {
+            let attempt = result.attempts[i]
+            if attempt.status != .Pass { info.push("Run ${i + 1}: ${attempt.reason}\n") }
+            if attempt.status != .Pass && attempt.blood is .Some(b) {
+                info.push("${blood_info(b)}\nReplay: ${blood_rerun(result.check, b)}\n")
+            }
+            if !attempt.stdout.is_empty() { stdout.push("${attempt.stdout}\n") }
+            if !attempt.stderr.is_empty() { stderr.push("${attempt.stderr}\n") }
+        }
+        if result.counterexample is .Some(witness) { info.push("${describe_example(witness)}\n") }
+        if result.status == .Skipped {
+            out.push("    <skipped message=\"Stopped after an earlier failure\"/>\n")
+        } else if result.status != .Pass {
+            let tag = if result.status is .Error | .Timeout | .Blocked { "error" } else { "failure" }
+            let status = label(result.status)
+            out.push("    <$tag type=\"$status\" message=\"$status: ${escape(test_name)}\">${escape(info)}</$tag>\n")
+        }
+        if !stdout.is_empty() { out.push("    <system-out>${escape(stdout)}</system-out>\n") }
+        if !stderr.is_empty() { out.push("    <system-err>${escape(stderr)}</system-err>\n") }
+        out.push("  </testcase>\n")
+    }
+    out.push("</testsuite>\n")
+    out
+}
+
+// An output flag is easy to mistype. Only replace an empty file or one
+// of our own reports. Read a fixed prefix, even for large previous runs.
+priv fn previous_report(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.new()
+    let size = std.sys.Fs.read_at(fd, 0, 128, mut bytes)?
+    if size == 0 { return true }
+    let head = std.text.from_utf8_lossy(bytes.view_of())
+    head.starts_with("<!doctype html>\n<!-- Theranos report -->") ||
+        head.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- Theranos report -->") ||
+        head.replace(" ", "").replace("\n", "").replace("\t", "").replace("\r", "").starts_with(r#"{"generator":"theranos","#)
+}
+
+priv fn validate_destinations(plan: Plan, opts: Options) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let paths: Set<str> = Set.new()
+    let outputs: Vec<Option<str>> = [opts.html.clone(), opts.junit.clone(), opts.json_file.clone()]
+    for output in outputs {
+        if output is .Some(path) {
+            let resolved = std.sys.Fs.resolve(path)?
+            for other in paths.items_view() {
+                if other.starts_with("$resolved/") || resolved.starts_with("$other/") {
+                    fail problem("a report file cannot also be a report directory")
+                }
+            }
+            if !paths.insert(resolved.clone()) { fail problem("reports need distinct files") }
+            if opts.input is .Some(file) && file != "-" && std.sys.Fs.resolve(file)? == resolved {
+                fail problem("refusing to overwrite the input file: $path")
+            }
+            if std.sys.Fs.exists(path)? {
+                let stat = std.sys.Fs.stat(path)?
+                if stat.kind != .File { fail problem("report destination must be a regular file: $path") }
+                let file = std.path.file_name(resolved) ?? ""
+                if (stat.mode & 73) != 0 || (source_file(file) && !file.ends_with(".html")) ||
+                    file == "package-lock.json" || file == "composer.lock" || file == "theranos.schema.json" {
+                    fail problem("refusing to overwrite source code, a project file or an executable: $path")
+                }
+                if !previous_report(path)? {
+                    fail problem("$path already contains data; choose a new path or an existing Theranos report")
+                }
+            }
+            if resolved.ends_with("/theranos.json") || (plan.source.ends_with(".json") && resolved == std.sys.Fs.resolve(plan.source)?) {
+                fail problem("refusing to overwrite a manifest: $path")
+            }
+            if plan.source == "files" {
+                for check in plan.checks {
+                    if resolved == std.sys.Fs.resolve(check.name)? { fail problem("refusing to overwrite a test: $path") }
+                }
+            }
+        }
+    }
+    // Wait until every destination has been checked before creating folders.
+    for path in paths.items_view() {
+        std.sys.Fs.make_dir_all(path_parent(path))?
+    }
+}
+
+priv fn save_reports(report: Report, opts: Options) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    if opts.json_file is .Some(path) {
+        std.sys.Fs.write_atomic(path, "${std.json.encode(report)}\n")?
+        if !opts.json { write_console("  JSON: ${clean(path)}\n", false, opts.github)? }
+    }
+    if opts.junit is .Some(path) {
+        std.sys.Fs.write_atomic(path, junit(report))?
+        if !opts.json { write_console("  JUnit: ${clean(path)}\n", false, opts.github)? }
+    }
+    if opts.html is .Some(path) {
+        std.sys.Fs.write_atomic(path, html(report))?
+        if !opts.json { write_console("  Lab report: ${clean(path)}\n", false, opts.github)? }
+    }
+}

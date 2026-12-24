@@ -1,0 +1,127 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/designxdevelop/theranos/v0.1.0/theranos.schema.json",
+  "title": "Theranos test manifest",
+  "description": "Run independent suites or compare programs using shared samples.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string" },
+    "name": { "$ref": "#/$defs/label" },
+    "suites": { "type": "array", "items": { "$ref": "#/$defs/suite" } },
+    "panels": { "type": "array", "items": { "$ref": "#/$defs/panel" } }
+  },
+  "anyOf": [
+    { "required": ["suites"], "properties": { "suites": { "minItems": 1 } } },
+    { "required": ["panels"], "properties": { "panels": { "minItems": 1 } } }
+  ],
+  "$defs": {
+    "label": { "type": "string", "pattern": "^(?=.*\\S)[^\\u0000-\\u001f\\u007f-\\u009f]+$" },
+    "arg": { "type": "string", "pattern": "^[^\\u0000]*$" },
+    "args": { "type": "array", "items": { "$ref": "#/$defs/arg" } },
+    "stdin": { "type": "string", "description": "Exact UTF-8 input, up to 16 MiB. Include any trailing newline explicitly." },
+    "exit": { "type": "integer", "minimum": 0, "maximum": 255, "default": 0 },
+    "stream": {
+      "type": ["string", "null"],
+      "description": "Omit to ignore. An empty string requires silence after newline normalization."
+    },
+    "expect": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "exit": { "$ref": "#/$defs/exit" },
+        "stdout": { "$ref": "#/$defs/stream" },
+        "stderr": { "$ref": "#/$defs/stream" }
+      }
+    },
+    "suite": {
+      "type": "object",
+      "additionalProperties": false,
+      "oneOf": [{ "required": ["run"] }, { "required": ["framework"] }],
+      "properties": {
+        "name": { "$ref": "#/$defs/label" },
+        "framework": {
+          "description": "Runner ID from theranos frameworks.",
+          "enum": [
+            "blood", "node", "bun", "deno", "vitest", "jest", "mocha", "ava",
+            "jasmine", "playwright", "cypress", "pytest", "unittest", "nose2", "django",
+            "go", "cargo", "rust", "c", "cpp", "swift-file", "blood-bin", "go-bin",
+            "rust-bin", "swift-bin", "shell", "rspec", "minitest", "phpunit", "pest",
+            "maven", "gradle", "dotnet", "swift", "ctest", "mix", "dart", "flutter", "zig", "sbt"
+          ]
+        },
+        "run": {
+          "$ref": "#/$defs/args",
+          "description": "Executable followed by literal arguments. No implicit shell.",
+          "minItems": 1,
+          "prefixItems": [{ "pattern": "\\S" }]
+        },
+        "args": { "$ref": "#/$defs/args" },
+        "stdin": { "$ref": "#/$defs/stdin" },
+        "cwd": { "$ref": "#/$defs/arg", "description": "Relative to the manifest directory." },
+        "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 86400000, "default": 120000 },
+        "expect": { "$ref": "#/$defs/expect" }
+      }
+    },
+    "sample": {
+      "type": "object",
+      "required": ["name"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "$ref": "#/$defs/label" },
+        "args": { "$ref": "#/$defs/args", "description": "Appended to every target's runtime arguments." },
+        "stdin": { "$ref": "#/$defs/stdin" },
+        "exit": { "$ref": "#/$defs/exit" },
+        "stdout": { "$ref": "#/$defs/stream" },
+        "stderr": { "$ref": "#/$defs/stream" },
+        "boundary": { "type": "boolean", "default": false }
+      }
+    },
+    "int64": { "type": "integer", "minimum": -9223372036854775808, "maximum": 9223372036854775807 },
+    "generate": {
+      "type": "object",
+      "description": "Add deterministic argument vectors. Each seed has a separate Blood tape. Ranges include both endpoints.",
+      "required": ["args"],
+      "additionalProperties": false,
+      "properties": {
+        "seed": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615, "default": 0 },
+        "count": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 32 },
+        "args": {
+          "type": "array", "minItems": 1, "maxItems": 64,
+          "items": {
+            "type": "object",
+            "required": ["min", "max"],
+            "additionalProperties": false,
+            "properties": { "min": { "$ref": "#/$defs/int64" }, "max": { "$ref": "#/$defs/int64" } }
+          }
+        }
+      }
+    },
+    "panel": {
+      "type": "object",
+      "required": ["name", "targets"],
+      "anyOf": [
+        { "required": ["samples"], "properties": { "samples": { "minItems": 1 } } },
+        { "required": ["generate"] }
+      ],
+      "dependentRequired": { "generate": ["reference"] },
+      "additionalProperties": false,
+      "properties": {
+        "name": { "$ref": "#/$defs/label" },
+        "reference": {
+          "$ref": "#/$defs/label",
+          "description": "Compare stdout to this target when a sample omits stdout."
+        },
+        "targets": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/suite", "not": { "anyOf": [{ "required": ["expect"] }, { "required": ["stdin"] }] } }
+        },
+        "samples": { "type": "array", "items": { "$ref": "#/$defs/sample" } },
+        "generate": { "$ref": "#/$defs/generate" }
+      },
+      "if": { "required": ["reference"] },
+      "then": { "properties": { "targets": { "minItems": 2 } } }
+    }
+  }
+}

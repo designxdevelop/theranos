@@ -1,0 +1,41 @@
+namespace drop
+
+// Surface waves on a 96 × 73 grid wrapped around the long axis of the drop.
+// First half of the buffer: signed displacement. Second half: velocity.
+// The poles are pinned. Caller advances a fixed 1/120 s per invocation.
+priv const W: u64 = 96
+priv const H: u64 = 73
+priv const N: u64 = W * H
+
+@export("step")
+pub fn step(mut state: [f32], u: f32, v: f32, impulse: f32) -> f32 {
+    if state.len() != N * 2 { return -1.0 }
+    let peak = 0.0f32
+    for row in 1..H - 1 {
+        let y = row.to_f32() / (H - 1).to_f32()
+        let pole = std.f32.min(1.0, 10.0f32 * std.f32.min(y, 1.0f32 - y))
+        let dy = (y - v) * 9.0f32
+        for col in 0..W {
+            let i = row * W + col
+            let left = if col == 0 { i + W - 1 } else { i - 1 }
+            let right = if col == W - 1 { i + 1 - W } else { i + 1 }
+            let h = state[i]
+            let laplacian = state[left] + state[right] + state[i - W] + state[i + W] - 4.0f32 * h
+            let speed = state[N + i] + 0.18f32 * laplacian - 0.0027f32 * h
+            if impulse != 0.0 {
+                let dist = std.f32.abs(col.to_f32() / W.to_f32() - u)
+                let dx = std.f32.min(dist, 1.0f32 - dist) * 14.0f32
+                let weight = std.f32.max(0.0, 1.0f32 - dx * dx - dy * dy)
+                speed += impulse * weight * weight
+            }
+            state[N + i] = speed * (0.90f32 + pole * 0.068f32)
+        }
+    }
+    // Integrate only after all accelerations have read the same surface.
+    for i in W..N - W {
+        let next = std.f32.min(0.22, std.f32.max(-0.22, state[i] + state[N + i]))
+        state[i] = next
+        peak = std.f32.max(peak, std.f32.abs(next))
+    }
+    peak
+}

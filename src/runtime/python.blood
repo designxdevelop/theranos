@@ -1,0 +1,364 @@
+namespace theranos
+
+// A small, dependency-free Python collector. Real Python imports and asserts
+// run inside the user's interpreter. Missing fixtures never receive dummy data.
+priv const PY_RUNNER: str = r##"
+import asyncio, contextlib, importlib.util, inspect, io, itertools, math, os, re
+import sys, tempfile, traceback, types, unittest
+from collections import namedtuple
+from pathlib import Path
+
+HINT = 'Use --native with pytest installed, or try --fetch.'
+if not __debug__:
+    raise RuntimeError('Python optimization disables assert. Unset PYTHONOPTIMIZE.')
+sys.path.insert(0, os.getcwd())
+pytest = types.ModuleType('pytest')
+sys.modules['pytest'] = pytest
+
+class Skip(Exception): pass
+def skip(reason='skipped'):
+    raise Skip(reason)
+def fail(reason='failed'):
+    raise AssertionError(reason)
+
+@contextlib.contextmanager
+def raises(expected_exception, *, match=None):
+    info = types.SimpleNamespace()
+    try:
+        yield info
+    except expected_exception as exc:
+        info.value, info.type = exc, type(exc)
+        if match is not None and not re.search(match, str(exc)):
+            raise AssertionError(f'{exc!s} does not match {match!r}') from exc
+    else:
+        raise AssertionError(f'Did not raise {expected_exception!r}')
+
+class Approx:
+    def __init__(self, value, rel=None, abs=None, nan_ok=False):
+        self.value, self.rel, self.abs, self.nan_ok = value, rel, abs, nan_ok
+    def __eq__(self, other):
+        v = self.value
+        if isinstance(v, (list,tuple)):
+            return len(v) == len(other) and all(Approx(x,self.rel,self.abs,self.nan_ok) == y for x,y in zip(v,other))
+        if self.nan_ok and math.isnan(v) and math.isnan(other): return True
+        if v == other: return True
+        if not math.isfinite(v): return False
+        rel = self.rel if self.rel is not None else (0 if self.abs is not None else 1e-6)
+        return abs(v-other) <= max(self.abs if self.abs is not None else 1e-12, rel*abs(v))
+
+def fixture(fn=None, *, name=None, scope='function', autouse=False):
+    if scope != 'function':
+        raise RuntimeError('Only function-scoped fixtures are built in. ' + HINT)
+    def wrap(f):
+        f._fixture = (name or f.__name__, autouse)
+        return f
+    return wrap(fn) if fn is not None else wrap
+
+class Mark:
+    def parametrize(self, argnames, argvalues, *, ids=None):
+        names = [n.strip() for n in argnames.split(',')] if isinstance(argnames,str) else list(argnames)
+        if len(names) != len(set(names)) or not all(names): raise ValueError('Invalid parameter names')
+        rows = []
+        for i,row in enumerate(argvalues):
+            vals = [row] if len(names) == 1 and isinstance(argnames,str) and ',' not in argnames else list(row)
+            if len(vals) != len(names): raise ValueError('parametrize: wrong row length')
+            label = None if ids is None or callable(ids) else ids[i]
+            if label is None:
+                parts = []
+                for name,v in zip(names,vals):
+                    part = ids(v) if callable(ids) else None
+                    if part is None:
+                        part = str(v) if isinstance(v,(str,int,float)) or v is None else name+str(i)
+                    parts.append(str(part))
+                label = '-'.join(parts)
+            rows.append((str(label),dict(zip(names,vals))))
+        if ids is not None and not callable(ids) and len(ids) != len(rows):
+            raise ValueError('parametrize: wrong number of ids')
+        def wrap(fn):
+            fn._params = getattr(fn,'_params',[]) + [rows]
+            return fn
+        return wrap
+    def usefixtures(self, *names):
+        def wrap(fn):
+            fn._usefixtures = getattr(fn,'_usefixtures',()) + names
+            return fn
+        return wrap
+    def skip(self, reason='skipped'):
+        if callable(reason): return self.skip()(reason)
+        def wrap(fn):
+            fn._skip = reason
+            return fn
+        return wrap
+    def skipif(self, condition, *, reason):
+        if isinstance(condition, str): raise TypeError('String skip conditions require pytest')
+        return self.skip(reason) if condition else lambda f: f
+    def __getattr__(self, name):
+        raise RuntimeError(f'Unsupported pytest mark: {name}. {HINT}')
+
+pytest.mark, pytest.fixture, pytest.raises = Mark(), fixture, raises
+pytest.approx, pytest.fail, pytest.skip = Approx, fail, skip
+pytest.mark.asyncio = lambda fn: fn
+
+class MonkeyPatch:
+    def __init__(self):
+        self.stack = contextlib.ExitStack()
+    def undo(self):
+        self.stack.close()
+    def setitem(self, mapping, key, value):
+        if key in mapping: self.stack.callback(mapping.__setitem__,key,mapping[key])
+        else: self.stack.callback(mapping.pop,key,None)
+        mapping[key] = value
+    def delitem(self, mapping, key, raising=True):
+        if key not in mapping and not raising: return
+        old = mapping.pop(key)
+        self.stack.callback(mapping.__setitem__,key,old)
+    def setenv(self, key, value, prepend=None):
+        if prepend and key in os.environ: value = str(value) + prepend + os.environ[key]
+        self.setitem(os.environ,key,str(value))
+    def delenv(self, key, raising=True):
+        self.delitem(os.environ,key,raising)
+    def setattr(self, target, name, value, raising=True):
+        if raising and not hasattr(target,name): raise AttributeError(name)
+        own = vars(target) if hasattr(target,'__dict__') else {}
+        old = own.get(name)
+        restore = name in own
+        setattr(target,name,value)
+        if restore: self.stack.callback(setattr,target,name,old)
+        else: self.stack.callback(delattr,target,name)
+    def chdir(self, path):
+        old = os.getcwd()
+        os.chdir(path)
+        self.stack.callback(os.chdir,old)
+    def syspath_prepend(self, path):
+        self.stack.callback(sys.path.__setitem__,slice(None),sys.path[:])
+        sys.path.insert(0,str(path))
+        importlib.invalidate_caches()
+    @classmethod
+    @contextlib.contextmanager
+    def context(cls):
+        m = cls()
+        try: yield m
+        finally: m.undo()
+pytest.MonkeyPatch = MonkeyPatch
+
+Captured = namedtuple('Captured', ['out','err'])
+class Capture:
+    def __init__(self, cleanup):
+        self.out, self.err = io.StringIO(), io.StringIO()
+        cleanup.enter_context(contextlib.redirect_stdout(self.out))
+        cleanup.enter_context(contextlib.redirect_stderr(self.err))
+    def readouterr(self):
+        value = Captured(self.out.getvalue(), self.err.getvalue())
+        for stream in (self.out,self.err):
+            stream.seek(0)
+            stream.truncate()
+        return value
+
+def finish_fixture(generator, name):
+    # pytest resumes the generator normally even if the test failed. An
+    # exception handler around yield must never swallow a failed assertion.
+    try: next(generator)
+    except StopIteration: return
+    finally: generator.close()
+    raise RuntimeError(f'Fixture {name} yielded more than once')
+
+def call_test(fn, params, fixtures, use):
+    values = dict(params)
+    resolving = set()
+    used = set()
+    with contextlib.ExitStack() as cleanup:
+        def resolve(key):
+            if key in values:
+                used.add(key)
+                return values[key]
+            if key in resolving: raise ValueError('Recursive fixture: ' + key)
+            resolving.add(key)
+            if key in fixtures:
+                f = fixtures[key]
+                kw = arguments(f)
+                if inspect.iscoroutinefunction(f) or inspect.isasyncgenfunction(f):
+                    raise TypeError('Async fixtures require pytest. ' + HINT)
+                if inspect.isgeneratorfunction(f):
+                    generator = f(**kw)
+                    try: result = next(generator)
+                    except StopIteration: raise RuntimeError(f'Fixture {key} did not yield')
+                    cleanup.callback(finish_fixture, generator, key)
+                else:
+                    result = f(**kw)
+                    if inspect.isawaitable(result): raise TypeError('Async fixtures require pytest')
+            elif key == 'tmp_path':
+                result = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
+            elif key == 'monkeypatch':
+                result = cleanup.enter_context(MonkeyPatch.context())
+            elif key == 'capsys':
+                result = Capture(cleanup)
+            else:
+                raise LookupError(f'Unknown fixture {key!r}. {HINT}')
+            resolving.remove(key)
+            values[key] = result
+            return result
+        def arguments(f):
+            return {name:resolve(name) for name,p in inspect.signature(f).parameters.items()
+                    if p.default is inspect.Parameter.empty or name in params}
+        for key,f in fixtures.items():
+            if f._fixture[1]: resolve(key)
+        for key in use: resolve(key)
+        kwargs = arguments(fn)
+        unused = set(params) - used
+        if unused: raise ValueError('Unused test parameters: ' + ', '.join(sorted(unused)))
+        result = fn(**kwargs)
+        if inspect.isawaitable(result): result = asyncio.run(result)
+        if result is not None: raise TypeError('A test must assert, not return a value')
+
+def load(file):
+    for parent in [file.parent, *file.parents]:
+        if (parent / 'conftest.py').is_file():
+            raise RuntimeError('conftest.py needs the full fixture loader. ' + HINT)
+        if parent == Path.cwd(): break
+    sys.path.insert(0, str(file.parent))
+    parts = [file.stem]
+    parent = file.parent
+    while (parent / '__init__.py').is_file():
+        parts.insert(0, parent.name)
+        parent = parent.parent
+    sys.path.insert(0, str(parent))
+    spec = importlib.util.spec_from_file_location('.'.join(parts), file)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+def tests(mod):
+    for name, obj in vars(mod).items():
+        if name.startswith('test') and inspect.isfunction(obj) and not hasattr(obj,'_fixture'):
+            yield name, obj, None, lambda f=obj: f
+        if inspect.isclass(obj) and name.startswith('Test') and not issubclass(obj,unittest.TestCase):
+            for method in dir(obj):
+                if (method.startswith('test') and inspect.isfunction(getattr(obj,method))
+                        and not hasattr(getattr(obj,method),'_fixture')):
+                    yield name+'::'+method, getattr(obj,method), obj, lambda cls=obj,m=method: getattr(cls(),m)
+
+# Parse the common boolean -k grammar without evaluating Python expressions.
+def selector(expr):
+    if not expr: return lambda _: True
+    tokens = re.findall(r'[\w.:-]+|[^\s]',expr.lower())
+    tokens.reverse()
+    def take(token):
+        if tokens and tokens[-1] == token:
+            tokens.pop()
+            return True
+        return False
+    def term():
+        if take('not'):
+            inner = term()
+            return lambda name: not inner(name)
+        if take('('):
+            inner = disjunction()
+            if not take(')'): raise ValueError('Unclosed -k group')
+            return inner
+        word = tokens.pop() if tokens else ''
+        if not re.fullmatch(r'[\w.:-]+',word) or word in ('and','or'):
+            raise ValueError('Invalid -k expression. ' + HINT)
+        return lambda name: word in name
+    def conjunction():
+        items = [term()]
+        while take('and'): items.append(term())
+        return lambda name: all(f(name) for f in items)
+    def disjunction():
+        items = [conjunction()]
+        while take('or'): items.append(conjunction())
+        return lambda name: any(f(name) for f in items)
+    matches = disjunction()
+    if tokens: raise ValueError('Invalid -k expression. ' + HINT)
+    return matches
+
+def flatten(suite):
+    for item in suite:
+        if isinstance(item,unittest.TestSuite): yield from flatten(item)
+        else: yield item
+
+files, needle = [], ''
+args = iter(sys.argv[1:])
+for arg in args:
+    if re.fullmatch(r'-[qvs]+',arg): continue
+    if arg in ('-h','--help'):
+        print('Bundled pytest: [files or directories...] [-qvs] [-k EXPRESSION]\n' + HINT)
+        sys.exit(0)
+    if arg == '-k':
+        needle = next(args)
+    elif arg.startswith('-'): raise ValueError(f'Unsupported option {arg}. {HINT}')
+    else: files.append(arg)
+matches = selector(needle)
+
+def collect(operands):
+    for arg in operands or ['.']:
+        path,_,selected = arg.partition('::')
+        p = Path(path).resolve()
+        if not p.is_dir():
+            yield p,selected
+            continue
+        for base,dirs,names in os.walk(p):
+            dirs[:] = sorted(d for d in dirs if not d.startswith('.') and d not in
+                             ('node_modules','vendor','venv','target','dist','build','__pycache__'))
+            for name in sorted(names):
+                if Path(base,name).is_symlink(): continue
+                if name == 'test.py' or name.endswith('_test.py') or (name.startswith('test_') and name.endswith('.py')):
+                    yield Path(base,name),selected
+
+ran = errors = 0
+for file,selected in collect(files):
+    mod = load(file)
+    fixtures = {f._fixture[0]:f for f in vars(mod).values() if inspect.isfunction(f) and hasattr(f,'_fixture')}
+    if any(hasattr(mod,n) for n in ('setup_module','teardown_module','setup_function','teardown_function',
+                                    'pytest_plugins','pytestmark','pytest_generate_tests')):
+        raise RuntimeError('Module hooks, plugins and module-level marks need pytest. ' + HINT)
+    found = False
+    native = unittest.TestSuite()
+    for case in flatten(unittest.defaultTestLoader.loadTestsFromModule(mod)):
+        name = case.__class__.__name__+'::'+case._testMethodName
+        if selected and name != selected and not name.startswith(selected+'::'): continue
+        found = True
+        if matches((file.name+'::'+name).lower()): native.addTest(case)
+    if native.countTestCases():
+        outcome = unittest.TextTestRunner().run(native)
+        ran += outcome.testsRun - len(outcome.skipped)
+        errors += int(not outcome.wasSuccessful())
+    for name,info,cls,bind in tests(mod):
+        groups = getattr(cls,'_params',[]) + getattr(info,'_params',[])
+        for rows in itertools.product(*groups):
+            case = name + ('['+'-'.join(label for label,row in rows)+']' if rows else '')
+            if selected and selected not in (name,case) and not name.startswith(selected+'::'): continue
+            found = True
+            title = f'{file.name}::{case}'
+            if not matches(title.lower()): continue
+            params = {k:v for _,row in rows for k,v in row.items()}
+            if len(params) != sum(len(row) for _,row in rows): raise ValueError('Duplicate parameter name')
+            try:
+                if hasattr(info,'_skip'): skip(info._skip)
+                if hasattr(cls,'_skip'): skip(cls._skip)
+                fn = bind()
+                owner = getattr(fn,'__self__',None)
+                local = fixtures.copy()
+                if cls is not None:
+                    if any(hasattr(cls,n) for n in ('setup_method','teardown_method','setup_class','teardown_class')):
+                        raise RuntimeError('xUnit class hooks need pytest. ' + HINT)
+                    for attr in dir(cls):
+                        member = getattr(cls,attr)
+                        if hasattr(member,'_fixture'):
+                            if owner is None: raise RuntimeError('Static tests with class fixtures need pytest. ' + HINT)
+                            local[member._fixture[0]] = getattr(owner,attr)
+                use = getattr(cls,'_usefixtures',()) + getattr(info,'_usefixtures',())
+                call_test(fn, params, local, use)
+                print('PASS', title)
+            except Skip as s:
+                print('SKIP',title,s)
+                continue
+            except Exception:
+                errors += 1
+                print('FAIL', title, file=sys.stderr)
+                traceback.print_exc()
+            ran += 1
+    if selected and not found: raise LookupError('No such test: ' + selected)
+if not ran: sys.exit('No runnable tests collected. ' + HINT)
+sys.exit(1 if errors else 0)
+"##

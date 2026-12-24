@@ -1,0 +1,50 @@
+namespace theranos
+
+// No supervisor in this mode: execve preserves the process ID, terminal,
+// standard streams and signal delivery. Never add adapter defaults here.
+priv fn exec_path(program: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if program.contains("/") { return program.clone() }
+    let local = match program {
+        "jest" | "vitest" | "mocha" | "ava" | "jasmine" | "playwright" | "cypress" => "./node_modules/.bin/$program",
+        "pytest" | "nose2" => "./.venv/bin/$program",
+        "phpunit" | "pest" => "./vendor/bin/$program",
+        "rspec" => "./bin/rspec",
+        _ => "",
+    }
+    if !local.is_empty() && (std.sys.Fs.exists(local) ?? false) { return local }
+    std.sys.which(program, .AllowScripts) ?? ""
+}
+
+priv fn passthrough(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } {
+    let start = if (args.get(1) ?? "") == "--" { 2u64 } else { 1u64 }
+    let program = args.get(start) ?? ""
+    if program.is_empty() || (start == 1 && program.starts_with("-")) {
+        let usage = "Usage: theranos exec [--] COMMAND [ARGS…]\nRun an installed command with its own streams, signals and exit code.\nExample: theranos exec vitest run --coverage"
+        if program == "--help" || program == "-h" {
+            std.sys.Stdio.write_out("$usage\n") catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("theranos exec: ${kind.message()}")
+                    return 2
+                },
+            }
+            return 0
+        }
+        std.sys.Stdio.eprintln(usage)
+        return 2
+    }
+    let path = exec_path(program)
+    if path.is_empty() {
+        std.sys.Stdio.eprintln(clean("theranos exec: $program: command not found"))
+        return 127
+    }
+    let argv = args.slice(start, args.len())
+    let env = std.sys.Env.snapshot()
+    std.sys.exec_replace(path, argv, env) catch {
+        std.os.Errno { code } => {
+            let err = std.sys.io_of(code, path)
+            std.sys.Stdio.eprintln(clean("theranos exec: $path: ${err.kind.message()}"))
+            return if err.kind == .NotFound { 127 } else { 126 }
+        },
+    }
+    126
+}

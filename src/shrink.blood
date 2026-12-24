@@ -1,0 +1,164 @@
+namespace theranos
+
+// A probe is a new execution of both programs with the same arguments.
+// Only a stdout disagreement with two valid exits can replace the witness.
+priv const PROBE_LIMIT: u64 = 64
+priv const PROBE_TIME_NS: u64 = 10_000_000_000
+
+@derive(std.Json)
+priv struct Trial {
+    args: Vec<str>,
+    outcome: str,
+}
+
+@derive(std.Json)
+priv struct Regression {
+    name: str,
+    args: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct Counterexample {
+    original: Vec<str>,
+    sample: Regression,
+    difference: str,
+    replay: str,
+    trials: Vec<Trial>,
+}
+
+@derive(Eq)
+priv struct Answers {
+    reference: str,
+    target: str,
+}
+
+priv struct Search {
+    commands: Vec<std.sys.Command>,
+    jobs: u64,
+    started: u64,
+    trials: Vec<Trial> = [],
+    best: Vec<str>,
+    answers: Answers,
+}
+
+priv fn probe(search: Search, args: Vec<str>) -> Option<Answers>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let elapsed = std.sys.Clock.now() - search.started
+    if elapsed >= PROBE_TIME_NS { return .None }
+    let commands = search.commands.clone()
+    for cmd in mut commands {
+        cmd.args.append_cloned(args)
+        let budget = (PROBE_TIME_NS - elapsed) / (if search.jobs == 1 { 2u64 } else { 1u64 })
+        if budget == 0 { return .None }
+        cmd.timeout_ns = std.num.min(cmd.timeout_ns, budget)
+    }
+    let batch = std.sys.run_capture_batch(commands, search.jobs)?
+    let outputs: Vec<str> = []
+    for i in 0..2 {
+        let result = inspect_output(batch[i], Expected {}, commands[i], commands[i].timeout_ns / 1_000_000)
+        if result.status != .Pass { return .None }
+        outputs.push(result.stdout.clone())
+    }
+    .Some(Answers { reference: outputs[0].clone(), target: outputs[1].clone() })
+}
+
+priv fn test_candidate(mut search: Search, slot: u64, value: i64) -> bool
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let args = search.best.clone()
+    args[slot] = "$value"
+    let result = probe(search, args)?
+    let outcome = if result is .Some(a) {
+        if normal(a.reference) == normal(a.target) { "agree" } else { "differ" }
+    } else { "invalid" }
+    let differs = outcome == "differ"
+    search.trials.push(Trial { args: args.clone(), outcome })
+    if result is .Some(a) && differs {
+        search.best = move args
+        search.answers = a.clone()
+        return true
+    }
+    false
+}
+
+// First try the closest permitted value to zero. If that fixes the
+// disagreement, bisect between the two observations. Revisit coordinates
+// because shrinking a later value may let us simplify an earlier one.
+// Discontinuous predicates are supported, but need not reach a global minimum.
+priv fn minimize(mut search: Search, ranges: Vec<IntegerRange>)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    loop {
+        let before = search.best.clone()
+        for i in 0..before.len() {
+            let near = if ranges.is_empty() { 0i64 } else { std.num.clamp(0i64, ranges[i].min, ranges[i].max) }
+            let far = std.num.parse_i64(search.best[i]) ?? 0
+            if near == far { continue }
+            if search.trials.len() >= PROBE_LIMIT || std.sys.Clock.now() - search.started >= PROBE_TIME_NS { return }
+            if test_candidate(mut search, i, near)? { continue }
+            // Endpoints have the same sign (or one is zero), so their
+            // distance fits in i64 even for the most negative input.
+            loop {
+                let mid = near + (far - near) / 2
+                if mid == far || mid == near || search.trials.len() >= PROBE_LIMIT ||
+                    std.sys.Clock.now() - search.started >= PROBE_TIME_NS { break }
+                if test_candidate(mut search, i, mid)? { far = mid } else { near = mid }
+            }
+        }
+        if before.len() == 1 || before == search.best { break }
+    }
+}
+
+priv fn shrink_failure(mut report: Report, work: Vec<Work>, env: Vec<str>, opts: Options)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    for i in 0..report.results.len() {
+        let check = report.results[i].check
+        let .Some(ref_index) = check.reference else { continue }
+        if !reducible(check) || report.results[i].attempts.is_empty() { continue }
+        let attempts = report.results[i].attempts
+        if !(attempts.all { a => a.status == .Fail && a.reason.starts_with("stdout vs ") }) { continue }
+        let commands: Vec<std.sys.Command> = []
+        for index in [ref_index, i] {
+            let cmd = command(report.results[index].check, work[index].run, env)
+            cmd.args.truncate(cmd.args.len() - check.sample_args.len())
+            commands.push(move cmd)
+        }
+        let baseline = report.results[ref_index]
+        let search = Search {
+            commands, jobs: std.num.min(report.jobs, 2), started: std.sys.Clock.now(),
+            best: check.sample_args.clone(), answers: Answers {
+                reference: baseline.attempts[0].stdout.clone(), target: attempts[0].stdout.clone(),
+            },
+        }
+        // Require stable answers, not just a matching excerpt of the first
+        // differing line. Refuse to make a stability claim from clipped logs.
+        let stable = (attempts.all { a => !a.truncated && a.stdout == search.answers.target }) &&
+            (baseline.attempts.all { a => !a.truncated && a.stdout == search.answers.reference })
+        let stream = "stdout vs ${baseline.check.target}"
+        if !stable || probe(search, check.sample_args)? != .Some(search.answers.clone()) {
+            report.results[i].attempts[0].reason.push("\nCould not reproduce the original difference. Try --repeat 3.")
+            return
+        }
+        minimize(mut search, check.ranges)?
+        let best = search.best.clone()
+        let confirmation = probe(search, best)?
+        if confirmation != .Some(search.answers.clone()) {
+            report.results[i].attempts[0].reason.push("\nCould not confirm a stable example within the reduction budget.")
+            return
+        }
+        let replay = replay_command(report.source, check, best, opts)
+        let witness = Counterexample {
+            original: check.sample_args.clone(),
+            sample: Regression { name: "Regression: ${check.name}", args: best },
+            replay, difference: diff_text(stream, search.answers.reference, search.answers.target), trials: search.trials,
+        }
+        report.results[i].counterexample = .Some(witness)
+        return
+    }
+}
+
+priv fn describe_example(witness: Counterexample) -> str {
+    let count = witness.trials.len()
+    let text = "Confirmed after $count probes: ${std.json.encode(witness.original)} → ${std.json.encode(witness.sample.args)}"
+    text.push("\n${witness.difference}\nReplay: ${witness.replay}")
+    text.push("\nAdd to samples: ${std.json.encode(witness.sample)}")
+    text
+}

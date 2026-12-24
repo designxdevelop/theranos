@@ -1,0 +1,189 @@
+namespace theranos
+
+// Never replay terminal escapes from subprocesses or project files.
+priv fn clean(s: str) -> str {
+    let out = ""
+    for ch in s.chars() {
+        if ch == 9 || ch == 10 || (ch >= 32 && (ch < 127 || ch > 159) && ch != 65534 && ch != 65535) {
+            std.text.push_char(mut out, std.text.Char(ch))
+        } else if ch != 13 { out.push("�") }
+    }
+    out
+}
+
+priv fn token(word: str) -> str {
+    if word.is_empty() { return "''" }
+    for c in word.chars() {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '/' || c == '-' || c == '_' || c == '.' || c == ':' || c == '@' || c == '=') {
+            return std.os.shell_quote(word)
+        }
+    }
+    word.clone()
+}
+
+priv fn command_line(argv: Vec<str>) -> str {
+    let words = [token(arg) for arg in argv]
+    clean(std.text.join(words, " "))
+}
+
+priv fn title(check: Check) -> str {
+    if !check.blood_test.is_empty() {
+        return if check.name == "blood" { check.blood_test.clone() } else { "${check.name} / ${check.blood_test}" }
+    }
+    if check.panel.is_empty() { check.name.clone() }
+    else { "${check.panel} / ${check.name} / ${check.target}" }
+}
+
+// The status column already carries the blood type. Keep the qualified
+// name intact in machine reports, selectors and reproduction commands.
+priv fn display_title(check: Check) -> str {
+    if check.blood_test.is_empty() { return title(check) }
+    let tag = "[${check.blood_type}]"
+    let full = check.blood_test
+    let start = if full.starts_with(tag) { 0u64 }
+        else if (try full.find(".$tag")) is .Ok(i) { i + 1 }
+        else { return title(check) }
+    let label = full[start + tag.len()..].trim_start()
+    if label.is_empty() { return title(check) }
+    let prefix = if check.name == "blood" { "" } else { "${check.name} / " }
+    if start == 0 { "$prefix$label" } else { "$prefix${full[..start - 1]} / $label" }
+}
+
+priv fn check_command(check: Check) -> str {
+    let prefix = if check.cwd == "." || check.cwd == "" { "" } else { "cd ${token(check.cwd)} && " }
+    let input = if check.stdin is .Some(text) { "  # stdin: ${text.len()} bytes" }
+        else if check.stdin_bytes is .Some(n) { "  # stdin: $n bytes" } else { "" }
+    if !check.blood_test.is_empty() {
+        let argv = exact_blood(check.run, [check.blood_test.clone()])
+        return clean("$prefix${command_line(argv)}$input")
+    }
+    if check.engine == "builtin" || check.engine == "temporary" || check.engine == "swift" || compiled(check.framework) {
+        let flag = if check.engine == "temporary" { "--fetch " } else if check.engine == "builtin" { "--builtin " }
+            else if check.framework == "c" || check.framework == "cpp" { "--native " } else { "" }
+        let first = match check.framework {
+            "pytest" | "nose2" | "blood-bin" => 3u64,
+            "mocha" | "swift-file" | "ava" | "jasmine" | "rust-bin" | "swift-bin" => 1u64,
+            _ => 2u64,
+        }
+        let line = "${prefix}theranos $flag${check.framework}"
+        if first < check.run.len() { line.push(" ${command_line(check.run.slice(first, check.run.len()))}") }
+        if !check.binary_args.is_empty() { line.push(" -- ${command_line(check.binary_args)}") }
+        return clean("$line$input")
+    }
+    clean("$prefix${command_line(check.run)}$input")
+}
+
+priv fn pad(text: str, width: u64) -> str {
+    let used = std.text.str_width(text)
+    if used >= width { return text.clone() }
+    let out = text.clone()
+    out.push(std.text.repeat(" ", width - used))
+    out
+}
+
+priv fn framework_listing(json: bool) -> str {
+    let items = catalog()
+    if json { return "${std.json.encode_pretty(items)}\n" }
+    let out = "theranos · ${items.len()} runners\n\n"
+    for item in items {
+        let cmd = if item.id == "minitest" { "ruby -Itest …" } else { command_line(item.run) }
+        out.push("  ${pad(item.id, 14)} ${pad(item.name, 31)} $cmd\n")
+    }
+    out.push("\nRun: theranos <id> [args…]   ·   Any other command: theranos -- <command> [args…]\n")
+    out
+}
+
+priv fn list_checks(plan: Plan) -> str {
+    let noun = if plan.checks.len() == 1 { "check" } else { "checks" }
+    let out = "${plan.name} · ${plan.checks.len()} $noun\n"
+    for check in plan.checks {
+        out.push("\n  ${pad(check.blood_type, 3)} ${title(check)}  [${check.engine}]\n    ${check_command(check)}\n")
+    }
+    out
+}
+
+priv fn ink(text: str, style: str, color: bool) -> str {
+    if color { "\x1b[${style}m$text\x1b[0m" } else { text.clone() }
+}
+
+priv fn banner(plan: Plan, opts: Options, color: bool) -> str {
+    let brand = ink("◆ theranos", "1;31", color)
+    let count = plan.checks.len()
+    let n = std.num.min(opts.jobs, count)
+    let rounds = if opts.repeat == 1 { "" } else { " × ${opts.repeat} runs" }
+    let noun = if (plan.checks.any { check => blood_results(check) }) {
+        if count == 1 { "suite" } else { "suites" }
+    } else if count == 1 { "check" } else { "checks" }
+    let line = "$count $noun$rounds · up to $n at once"
+    "\n  $brand  ${plan.name}  ${ink(line, "2", color)}\n\n"
+}
+
+priv fn indent(text: str, full: bool) -> str {
+    let safe = clean(text).trim_end()
+    if full || safe.len() <= 4096 { return safe.replace("\n", "\n          ") }
+    let start = safe.floor_char_boundary(safe.len() - 4096)
+    let tail = safe[start..].clone()
+    "…\n          ${tail.replace("\n", "\n          ")}"
+}
+
+priv fn terminal(report: Report, verbose: bool, color: bool) -> str {
+    let out = ""
+    // A direct call should still show the framework's test names, counts,
+    // diagnostics and help, even on success. Project runs stay compact.
+    let details = verbose || report.source == "framework" || report.source == "command"
+    let width = 0u64
+    for record in report.results { width = std.num.max(width, std.text.str_width(display_title(record.check))) }
+    width = std.num.min(width, 55)
+    for record in report.results {
+        let ok = record.status == .Pass
+        let tone = if ok { "32" } else if record.status == .Flaky { "1;33" }
+            else if record.status == .Skipped { "2" } else { "1;31" }
+        let status = ink(pad(label(record.status), 7), tone, color)
+        let name = pad(display_title(record.check), width)
+        let meta = if record.check.blood_test.is_empty() { "${record.duration_ms} ms" }
+            else if record.attempts[0].blood is .Some(b) { blood_info(b) } else { "Blood" }
+        let ms = ink(meta, "2", color)
+        let engine = if record.check.engine == "native" { "" } else { "  ${record.check.engine}" }
+        let group = ink(pad(record.check.blood_type, 3), "2", color)
+        out.push("  $status $group $name  $ms$engine\n")
+        let native_case = !record.check.blood_test.is_empty()
+        if (ok || record.status == .Skipped) && (!details || (native_case && !verbose &&
+            !(record.attempts.any { a => !a.stdout.is_empty() || !a.stderr.is_empty() }))) { continue }
+        if verbose || (record.check.panel.is_empty() && !native_case) {
+            out.push("          ${ink(check_command(record.check), "2", color)}\n")
+        }
+        if record.location is .Some(loc) { out.push("          ${ink(file_position(loc), "4", color)}\n") }
+        if !ok && !record.check.sample_args.is_empty() {
+            out.push("          Args: ${indent(std.json.encode(record.check.sample_args), details)}\n")
+        }
+        for i in 0..record.attempts.len() {
+            let attempt = record.attempts[i]
+            if !details && attempt.status == .Pass { continue }
+            if record.attempts.len() > 1 { out.push("          Run ${i + 1}: ${label(attempt.status)}\n") }
+            if !attempt.reason.is_empty() { out.push("          ${indent(attempt.reason, details)}\n") }
+            if attempt.status != .Pass && attempt.blood is .Some(b) {
+                out.push("          Replay: ${blood_rerun(record.check, b)}\n")
+            }
+            if !attempt.stdout.is_empty() && (details || !attempt.reason.contains("stdout")) {
+                out.push("          ${indent(attempt.stdout, details)}\n")
+            }
+            if !attempt.stderr.is_empty() && (details || !attempt.reason.contains("stderr")) {
+                out.push("          ${indent(attempt.stderr, details)}\n")
+            }
+        }
+        if record.counterexample is .Some(witness) { out.push("          ${indent(describe_example(witness), true)}\n") }
+        out.push("\n")
+    }
+    let green = ink("${report.passed} passed", "1;32", color)
+    let red = ink("${report.failed} failed", if report.failed > 0 { "1;31" } else { "2" }, color)
+    let flaky = if report.flaky > 0 { " (${report.flaky} flaky)" } else { "" }
+    let skipped = if report.skipped > 0 { " · ${report.skipped} skipped" } else { "" }
+    out.push("\n  $green · $red$flaky$skipped · ${report.duration_ms} ms wall time\n")
+    if report.source == "demo" && report.failed == 1 && report.total == 12 && report.results[10].status == .Fail
+        && report.results[10].attempts[0].reason.contains("9007199254740992") {
+        out.push("  A cent went missing. The board has been notified.\n")
+    }
+    out.push("\n")
+    out
+}

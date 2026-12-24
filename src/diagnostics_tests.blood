@@ -1,0 +1,55 @@
+namespace theranos
+
+test "[B+] test names with quotes and trailing source" {
+    assert test_literal(r#"  test "a \"drop\"." (seed: u64, mut t: std.Tape) {"#) == "a \"drop\"."
+    assert test_literal(r#"test "[B+] batch size survives storage" (seed: u64, mut t: std.Tape) {"#) == "[B+] batch size survives storage"
+    assert test_literal(r#"test "🩸" { assert true }"#) == "🩸"
+    assert test_literal("// test \"wrong\"") == ""
+    assert test_literal("test \"oops") == ""
+}
+
+test "[AB+] JSON cursor positions refer to the original manifest" {
+    let text = r#"{
+  "panels": [
+    {"name":"drops 🩸","samples":[
+      {"args":["a"],
+       "name":"with a \"quote\""}
+    ], "generate": {"count":2}},
+    {"generate":{"count":2},"name":"b",
+     "samples": [ {"name":"c"}, {"name":"d"} ]}
+  ]
+}"#
+    let lines = manifest_lines(text)?
+    assert lines.get("drops 🩸\0with a \"quote\"")? == 5
+    assert lines.get("drops 🩸\0")? == 6
+    assert lines.get("b\0")? == 7
+    assert lines.get("b\0c")? == 8
+    assert lines.get("b\0d")? == 8
+}
+
+test "[A+] suite assertions use the same name fallback as the planner" {
+    let text = r#"{
+      "panels": [],
+      "suites": [
+        {"run":["echo", "sample"]},
+        {"name":"🩸", "run":["printf"],
+         "expect":{"stdout":"yes"}},
+        {"framework":"blood","expect":{"exit":1}},
+        {"run":["./account"],"expect":{"exit":2}}
+      ]
+    }"#
+    let lines = manifest_lines(text)?
+    assert lines.len() == 3
+    assert lines.get("\0🩸")? == 6
+    assert lines.get("\0blood")? == 7
+    assert lines.get("\0./account")? == 8
+}
+
+test "[B+] long diffs show the first changed character without breaking UTF-8" {
+    let prefix = std.text.repeat("🩸", 400)
+    let diff = diff_text("stdout", "${prefix}aλ", "${prefix}bλ")
+    assert diff.contains("aλ")
+    assert diff.contains("bλ")
+    assert !diff.contains("�")
+    assert diff.len() < 600
+}

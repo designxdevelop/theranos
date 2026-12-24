@@ -1,0 +1,14 @@
+namespace ledger
+
+pub fn deposit(cents: i64) -> Option<i64> {
+    if cents < 0 || cents > 10_000 { return .None }
+    .Some(cents)
+}
+
+pub fn parse_amount(value: str) -> Option<i64> {
+    let cents = std.num.parse_i64(value) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow {} => return .None,
+    }
+    deposit(cents)
+}

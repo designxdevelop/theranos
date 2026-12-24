@@ -1,0 +1,452 @@
+namespace theranos
+
+// Stock Node's loader hooks cover ESM and require(), including imports from a
+// user's helper modules. Project files on disk are never rewritten.
+priv const JS_RUNNER: str = r##"
+'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+const { pathToFileURL, fileURLToPath } = require('node:url');
+const { registerHooks } = require('node:module');
+const { AsyncLocalStorage } = require('node:async_hooks');
+const { isDeepStrictEqual: strictEqual, inspect, format } = require('node:util');
+const { tracingChannel } = require('node:diagnostics_channel');
+const assert = require('node:assert/strict');
+const t = require('node:test');
+const [framework, ...args] = process.argv.slice(2);
+const hint = 'Use the installed framework with --native, or try --fetch.';
+if (!registerHooks) throw Error('Bundled JS tests need Node 22.15+ (22.18+ for TypeScript).');
+process.env.NODE_ENV ??= 'test';
+if (framework === 'vitest') {
+  process.env.VITEST = process.env.TEST = 'true';
+}
+
+const operands = [];
+const patternFlags = framework === 'mocha' ? ['-g', '--grep'] : ['-t','--testNamePattern','--test-name-pattern'];
+let pattern;
+for (let i = 0; i < args.length; i++) {
+  const arg = args[i];
+  if (arg === '--help' || arg === '-h') {
+    console.log(`Bundled ${framework}: [files or directories...] [${patternFlags[0]} REGEXP]\n${hint}`);
+    process.exit(0);
+  }
+  if (framework === 'jest' && ['--runInBand','-i','--ci'].includes(arg)) continue;
+  if (framework === 'vitest' && ['--no-isolate','--no-file-parallelism'].includes(arg)) continue;
+  const flag = patternFlags.find(f => arg === f || arg.startsWith(f + '='));
+  if (!flag) { operands.push(arg); continue; }
+  const value = arg === flag ? args[++i] : arg.slice(flag.length + 1);
+  if (value === undefined || pattern) throw Error(`Expected one ${flag} REGEXP.`);
+  pattern = new RegExp(value, framework === 'mocha' ? '' : 'i');
+}
+const files = new Set();
+function isTest(file) {
+  if (!/\.[cm]?[jt]sx?$/.test(file)) return false;
+  if (framework === 'vitest') return /\.(test|spec)\.[cm]?[jt]sx?$/.test(file);
+  return /(?:(?:^|[./_-])(?:test|spec)|(?:^|\/)test[-_][^/]+)\.[cm]?[jt]sx?$/.test(file) ||
+    /(?:^|\/)__tests__\//.test(file) || (framework === 'mocha' && /(?:^|\/)test\//.test(file));
+}
+function collect(file, explicit = false) {
+  if (file.startsWith('-')) throw Error(`Unsupported ${framework} option: ${file}. ${hint}`);
+  if (fs.statSync(file).isDirectory()) {
+    for (const entry of fs.readdirSync(file, {withFileTypes: true}).sort((a,b) => a.name.localeCompare(b.name))) {
+      if (entry.isSymbolicLink() || entry.name.startsWith('.') ||
+          ['node_modules', 'dist', 'coverage', 'build', 'target', 'vendor'].includes(entry.name)) continue;
+      collect(path.join(file, entry.name));
+    }
+  } else if (explicit || isTest(file)) {
+    if (/\.[jt]sx$/.test(file)) throw Error(`JSX in ${file} requires a transform. ${hint}`);
+    files.add(path.resolve(file));
+  }
+}
+for (const arg of operands.length ? operands : ['.']) collect(arg, true);
+if (!files.size) throw Error(`No ${framework} test files found. ${hint}`);
+
+let ran = 0;
+const scope = new AsyncLocalStorage();
+const assertions = new AsyncLocalStorage();
+function fullName(name) {
+  const group = scope.getStore();
+  return group ? `${group} ${name}` : String(name);
+}
+function invoke(fn, values) {
+  if (fn.length <= values.length) return fn(...values);
+  if (framework === 'vitest') return fn(...values, {expect});
+  return new Promise((resolve, reject) => fn(...values, err => err ? reject(err) : resolve()));
+}
+function define(name, fn, timeout, values = []) {
+  if (typeof fn !== 'function') throw Error(`Invalid test: ${name}. ${hint}`);
+  if (pattern && !pattern.test(fullName(name))) return;
+  t.test(String(name), {timeout: timeout ?? 5000}, async () => {
+    ++ran;
+    const state = {count: 0, wanted: null, required: false};
+    await assertions.run(state, () => invoke(fn, values));
+    if (state.wanted !== null && state.count !== state.wanted)
+      throw Error(`Expected ${state.wanted} assertions, received ${state.count}`);
+    if (state.required && !state.count) throw Error('Expected at least one assertion');
+  });
+}
+function suite(name, fn) {
+  const title = fullName(name);
+  t.describe(String(name), () => scope.run(title, fn));
+}
+function each(register) {
+  return rows => (name, fn, timeout) => rows.forEach((row, i) => {
+    const values = Array.isArray(row) ? row : [row];
+    const title = format(name.replace(/%#/g, String(i)), ...values);
+    if (register === suite) suite(title, () => fn(...values));
+    else define(title, fn, timeout, values);
+  });
+}
+define.each = each(define);
+suite.each = each(suite);
+define.skip = (name, fn) => t.test.skip(name, fn);
+define.todo = name => t.test.todo(name);
+suite.skip = (name, fn) => t.describe.skip(name, fn);
+for (const register of [define, suite]) {
+  register.skipIf = condition => condition ? register.skip : register;
+  register.runIf = condition => condition ? register : register.skip;
+}
+const hook = register => fn => register(() => invoke(fn, []), {timeout: 5000});
+
+// Asymmetric matchers can appear inside arrays, object fields and mock
+// arguments. Keep native deep comparison for other values (e.g. Maps).
+const asymmetric = Symbol('asymmetric');
+function equal(actual, expected, strict = false, seen = new Map()) {
+  if (expected?.[asymmetric]) return expected[asymmetric](actual);
+  if (actual == null || expected == null || typeof expected !== 'object' ||
+      typeof actual !== 'object' || Object.getPrototypeOf(actual) !== Object.getPrototypeOf(expected) ||
+      (!Array.isArray(expected) && Object.getPrototypeOf(expected) !== Object.prototype))
+    return strictEqual(actual, expected);
+  if (seen.has(expected)) return seen.get(expected) === actual;
+  if (Array.isArray(expected) && actual.length !== expected.length) return false;
+  // toEqual and mock argument comparisons ignore undefined object fields.
+  // toStrictEqual retains those fields and distinguishes holes in arrays.
+  const keys = o => Reflect.ownKeys(o).filter(k =>
+    Object.prototype.propertyIsEnumerable.call(o,k) && (strict || o[k] !== undefined));
+  const wanted = keys(expected);
+  if (keys(actual).length !== wanted.length) return false;
+  seen.set(expected,actual);
+  const ok = wanted.every(k => Object.hasOwn(actual,k) && equal(actual[k],expected[k],strict,seen));
+  seen.delete(expected);
+  return ok;
+}
+function expect(actual, message) {
+  return matchers(actual, false, message);
+}
+expect.assertions = count => {
+  if (!Number.isSafeInteger(count) || count < 0) throw TypeError('Expected an assertion count');
+  const state = assertions.getStore();
+  if (!state) throw Error('Use expect.assertions inside a test body. ' + hint);
+  state.wanted = count;
+};
+expect.hasAssertions = () => {
+  const state = assertions.getStore();
+  if (!state) throw Error('Use expect.hasAssertions inside a test body. ' + hint);
+  state.required = true;
+};
+function matchers(actual, inverted, message) {
+  function verify(condition, operation, expected) {
+    const state = assertions.getStore();
+    if (state) ++state.count;
+    if (Boolean(condition) === inverted) {
+      const tail = expected === undefined ? '' : ' ' + inspect(expected);
+      const printed = Array.isArray(actual?.mock?.calls) ? 'calls ' + inspect(actual.mock.calls,{depth:5}) : inspect(actual);
+      throw new assert.AssertionError({actual, expected,
+        message: `${message ? message + ': ' : ''}expected ${printed} ${inverted ? 'not ' : ''}${operation}${tail}`});
+    }
+  }
+  function promised(reject, negated = inverted) {
+    return new Proxy({}, {get(_, key) {
+      if (key === 'not') return promised(reject, !negated);
+      return async (...args) => {
+        if (typeof actual?.then !== 'function') throw new TypeError('Expected a promise');
+        const outcome = await Promise.resolve(actual).then(value => ({value}), error => ({error}));
+        assert.equal('error' in outcome, reject, reject ? 'Promise resolved' : 'Promise rejected');
+        const value = reject ? outcome.error : outcome.value;
+        const received = reject && key === 'toThrow' ? () => {throw value} : value;
+        matchers(received, negated, message)[key](...args);
+      };
+    }});
+  }
+  const calls = () => {
+    if (!Array.isArray(actual?.mock?.calls)) throw Error('Expected a mock function');
+    return actual.mock.calls;
+  };
+  const compare = (predicate, operation) => value => {
+    if (![actual,value].every(v => typeof v === 'number' || typeof v === 'bigint'))
+      throw TypeError('Expected numbers or bigints for comparison');
+    verify(predicate(actual,value), operation, value);
+  };
+  return {
+    get not() { return matchers(actual, !inverted, message); },
+    get resolves() { return promised(false); },
+    get rejects() { return promised(true); },
+    toBe: v => verify(Object.is(actual,v), 'to be', v),
+    toEqual: v => verify(equal(actual,v), 'to equal', v),
+    toStrictEqual: v => verify(equal(actual,v,true), 'to strictly equal', v),
+    toBeTruthy: () => verify(!!actual, 'to be truthy'),
+    toBeFalsy: () => verify(!actual, 'to be falsy'),
+    toBeNull: () => verify(actual === null, 'to be null'),
+    toBeNaN: () => verify(Number.isNaN(actual), 'to be NaN'),
+    toBeDefined: () => verify(actual !== undefined, 'to be defined'),
+    toBeUndefined: () => verify(actual === undefined, 'to be undefined'),
+    toBeInstanceOf: v => verify(actual instanceof v, 'to be an instance of', v),
+    toBeGreaterThan: compare((a,b) => a > b, 'to be greater than'),
+    toBeLessThan: compare((a,b) => a < b, 'to be less than'),
+    toBeGreaterThanOrEqual: compare((a,b) => a >= b, 'to be at least'),
+    toBeLessThanOrEqual: compare((a,b) => a <= b, 'to be at most'),
+    toBeCloseTo(v,n=2) {
+      if (typeof v !== 'number' || typeof actual !== 'number') throw TypeError('toBeCloseTo needs numbers');
+      verify(actual === v || Math.abs(actual-v) < 0.5 * 10**-n, 'to be close to', v);
+    },
+    toContain: v => verify(typeof actual === 'string' ? actual.includes(v) : [...actual].indexOf(v) >= 0, 'to contain', v),
+    toContainEqual: v => verify([...actual].some(x => equal(x,v)), 'to contain', v),
+    toHaveLength(v) {
+      if (typeof actual?.length !== 'number' || !Number.isSafeInteger(v) || v < 0)
+        throw TypeError('toHaveLength needs a length and a nonnegative integer');
+      verify(actual.length === v, 'to have length', v);
+    },
+    toMatch(v) {
+      if (typeof actual !== 'string' || !(typeof v === 'string' || v instanceof RegExp))
+        throw TypeError('toMatch needs a string and a string or RegExp pattern');
+      verify(typeof v === 'string' ? actual.includes(v) : new RegExp(v).test(actual), 'to match', v);
+    },
+    toMatchObject: v => verify(subset(actual, v), 'to match object', v),
+    toHaveProperty(key, ...rest) {
+      let v = actual;
+      const keys = Array.isArray(key) ? key : key.replace(/\[(\d+)\]/g,'.$1').replace(/^\./,'').split('.');
+      if (!keys.length) throw TypeError('toHaveProperty needs a path');
+      const present = keys.every(k => {
+        if (v == null || !(k in Object(v))) return false;
+        v = v[k]; return true;
+      });
+      verify(present && (!rest.length || equal(v,rest[0])), 'to have property', key);
+    },
+    toThrow(matcher) {
+      if (typeof actual !== 'function') throw new TypeError('toThrow needs a function');
+      let caught = false;
+      try { actual(); } catch (e) {
+        caught = matcher === undefined ||
+          (typeof matcher === 'function' ? e instanceof matcher :
+           matcher instanceof RegExp ? matcher.test(String(e?.message ?? e)) :
+           typeof matcher === 'string' ? String(e?.message ?? e).includes(matcher) : equal(matcher,e));
+      }
+      verify(caught, 'to throw', matcher);
+    },
+    toHaveBeenCalled: () => verify(calls().length > 0, 'to have been called'),
+    toHaveBeenCalledOnce: () => verify(calls().length === 1, 'to have been called once'),
+    toHaveBeenCalledTimes: n => verify(calls().length === n, 'to have been called times', n),
+    toHaveBeenCalledWith: (...v) => verify(calls().some(c => equal(c,v)), 'to have been called with', v),
+    toHaveBeenCalledExactlyOnceWith: (...v) => verify(calls().length === 1 && equal(calls()[0],v), 'to have been called once with', v),
+    toHaveBeenLastCalledWith: (...v) => verify(equal(calls().at(-1),v), 'to have been last called with', v),
+    toHaveBeenNthCalledWith: (n,...v) => verify(equal(calls()[n-1],v), `to have been called at ${n} with`, v),
+  };
+}
+function subset(actual, expected) {
+  if (expected?.[asymmetric]) return expected[asymmetric](actual);
+  if (!expected || typeof expected !== 'object') return equal(actual, expected);
+  if (Array.isArray(expected)) return Array.isArray(actual) && actual.length === expected.length &&
+    expected.every((v,i) => subset(actual[i],v));
+  if (Object.getPrototypeOf(expected) !== Object.prototype) return equal(actual, expected);
+  return actual != null && typeof actual === 'object' &&
+    Object.keys(expected).every(k => k in actual && subset(actual[k], expected[k]));
+}
+const partial = {
+  objectContaining: v => x => x != null && typeof x === 'object' &&
+    Object.keys(v).every(k => k in x && equal(x[k], v[k])),
+  arrayContaining: v => x => Array.isArray(x) && v.every(w => x.some(y => equal(y,w))),
+  stringContaining: v => x => typeof x === 'string' && x.includes(v),
+  stringMatching: v => x => typeof x === 'string' && new RegExp(v).test(x),
+  anything: () => x => x != null,
+  any: type => x => {
+    if (type === Object) return x != null && typeof x === 'object';
+    return x instanceof type || (x != null && typeof x !== 'object' && Object(x).constructor === type);
+  },
+};
+expect.not = {};
+for (const [name, predicate] of Object.entries(partial)) {
+  const make = (value, invert) => ({
+    [asymmetric]: actual => predicate(value)(actual) !== invert,
+    [inspect.custom]: () => `expect.${invert ? 'not.' : ''}${name}(${inspect(value)})`,
+  });
+  expect[name] = value => make(value, false);
+  expect.not[name] = value => make(value, true);
+}
+
+const globals = new Map();
+function stubGlobal(name, value) {
+  if (!globals.has(name)) globals.set(name, Object.getOwnPropertyDescriptor(globalThis,name));
+  Object.defineProperty(globalThis,name,{value,configurable:true,writable:true,enumerable:true});
+}
+function unstubAllGlobals() {
+  for (const [name, descriptor] of globals) {
+    if (descriptor) Object.defineProperty(globalThis,name,descriptor);
+    else delete globalThis[name];
+  }
+  globals.clear();
+}
+// Wait for actual Node import() completions, including modules loaded from
+// the callbacks of other imports. Do not guess how long a module takes.
+const pendingImports = new Set(), importWaiters = new Set();
+const imports = tracingChannel('module.import');
+let tracedImports = false;
+imports.start.subscribe(ctx => { tracedImports = true; pendingImports.add(ctx); });
+imports.asyncEnd.subscribe(ctx => {
+  pendingImports.delete(ctx);
+  if (!pendingImports.size) {
+    for (const resolve of importWaiters) resolve();
+    importWaiters.clear();
+  }
+});
+async function dynamicImportSettled() {
+  if (!tracedImports) throw Error('Node lacks module.import tracing. ' + hint);
+  do {
+    if (pendingImports.size) await new Promise(resolve => importWaiters.add(resolve));
+    await new Promise(resolve => setTimeout(resolve,0));
+  } while (pendingImports.size);
+}
+const spies = new Set();
+const mocks = new Set();
+function spyOn(obj, key, ...extra) {
+  const original = obj[key];
+  if (extra.length || typeof original !== 'function') throw Error('spyOn requires a method. ' + hint);
+  const own = Object.getOwnPropertyDescriptor(obj, key);
+  if (own && !('value' in own)) throw Error('Accessors require the full runner. ' + hint);
+  const fn = mockFn(original);
+  obj[key] = fn;
+  fn.mockRestore = () => {
+    if (!spies.delete(fn)) return;
+    if (own) Object.defineProperty(obj, key, own);
+    else delete obj[key];
+  };
+  spies.add(fn);
+  return fn;
+}
+function restoreAllMocks() {
+  for (const fn of [...spies].reverse()) fn.mockRestore();
+}
+function mockFn(impl = () => undefined) {
+  const original = impl;
+  const once = [];
+  const fn = function(...args) {
+    const entry = {type:'incomplete', value:undefined};
+    fn.mock.calls.push(args);
+    fn.mock.contexts.push(this);
+    fn.mock.results.push(entry);
+    try {
+      const result = (once.shift() ?? impl).apply(this, args);
+      entry.type = 'return';
+      return entry.value = result;
+    } catch (e) {
+      entry.type = 'throw'; entry.value = e;
+      throw e;
+    }
+  };
+  mocks.add(fn);
+  fn.mock = {calls: [], contexts: [], results: [], get lastCall() {return this.calls.at(-1)}};
+  fn.mockClear = () => {
+    fn.mock.calls.length = fn.mock.contexts.length = fn.mock.results.length = 0;
+    return fn;
+  };
+  fn.mockImplementation = f => { impl = f; return fn; };
+  fn.mockImplementationOnce = f => { once.push(f); return fn; };
+  fn.mockReturnThis = () => fn.mockImplementation(function() { return this; });
+  fn.mockReturnValue = v => fn.mockImplementation(() => v);
+  fn.mockReturnValueOnce = v => fn.mockImplementationOnce(() => v);
+  fn.mockResolvedValue = v => fn.mockImplementation(() => Promise.resolve(v));
+  fn.mockResolvedValueOnce = v => fn.mockImplementationOnce(() => Promise.resolve(v));
+  fn.mockRejectedValue = v => fn.mockImplementation(() => Promise.reject(v));
+  fn.mockRejectedValueOnce = v => fn.mockImplementationOnce(() => Promise.reject(v));
+  fn.mockReset = () => {
+    once.length = 0;
+    fn.mockClear();
+    return fn.mockImplementation(framework === 'vitest' ? original : () => undefined);
+  };
+  fn.mockRestore = fn.mockReset;
+  return fn;
+}
+
+// Explicit assignments let Node provide real named exports to ES modules.
+exports.describe = suite;
+exports.it = exports.test = define;
+exports.before = exports.beforeAll = hook(t.before);
+exports.after = exports.afterAll = hook(t.after);
+exports.beforeEach = hook(t.beforeEach);
+exports.afterEach = hook(t.afterEach);
+exports.expect = expect;
+exports.jest = exports.vi = {
+  fn: mockFn, spyOn, restoreAllMocks, mocked: value => value, isMockFunction: fn => Array.isArray(fn?.mock?.calls),
+  clearAllMocks() { for (const fn of mocks) fn.mockClear(); return this; },
+  resetAllMocks() { for (const fn of mocks) fn.mockReset(); return this; },
+  stubGlobal, unstubAllGlobals, dynamicImportSettled,
+};
+exports.spyOn = spyOn;
+exports.mock = mockFn;
+Object.assign(globalThis, exports);
+// Provide the standard Vite test-mode constants for local ES modules.
+// Leave environment files and Vite's plugin pipeline to the full runner.
+const prod = process.env.NODE_ENV === 'production';
+const metaEnv = { MODE:'test', DEV:!prod, PROD:prod, BASE_URL:'/', SSR:true, TEST:'true', VITEST:'true' };
+function load(url, context, next) {
+  const result = next(url, context);
+  if (framework !== 'vitest' || !url.startsWith('file:') || url.includes('/node_modules/') ||
+      !['module','module-typescript','typescript',undefined].includes(result.format) || !result.source) return result;
+  const source = typeof result.source === 'string' ? result.source : Buffer.from(result.source).toString('utf8');
+  if (!source.includes('import.meta.env')) return result;
+  const offset = source.startsWith('#!') ? source.indexOf('\n') + 1 : 0;
+  const init = `import.meta.env = ${JSON.stringify(metaEnv)};`;
+  return {...result,source:source.slice(0,offset) + init + source.slice(offset)};
+}
+registerHooks({load, resolve(spec, context, next) {
+  if (['vitest','@jest/globals','mocha','bun:test'].includes(spec))
+    return {shortCircuit: true, url: pathToFileURL(__filename).href};
+  // Stock Node needs explicit extensions in ESM. Existing TS projects often
+  // omit them, or import the path the compiler will give the emitted JS file.
+  try { return next(spec, context); }
+  catch (error) {
+    if (!/^\.{1,2}\//.test(spec) || !context.parentURL?.startsWith('file:') ||
+        !['ERR_MODULE_NOT_FOUND','MODULE_NOT_FOUND','ERR_UNSUPPORTED_DIR_IMPORT'].includes(error.code)) throw error;
+    const url = new URL(spec, context.parentURL);
+    const file = fileURLToPath(url);
+    if (file.split(path.sep).includes('node_modules')) throw error;
+    const candidates = [];
+    if (/\.[cm]?js$/.test(file)) candidates.push(file.replace(/js$/, 'ts'));
+    for (const base of [file, path.join(file, 'index')]) {
+      for (const suffix of ['.js','.ts','.mjs','.mts','.cjs','.cts']) candidates.push(base + suffix);
+    }
+    for (const candidate of candidates) {
+      if (!fs.statSync(candidate, {throwIfNoEntry:false})?.isFile()) continue;
+      const found = pathToFileURL(candidate);
+      found.search = url.search;
+      found.hash = url.hash;
+      return next(found.href, context);
+    }
+    throw error;
+  }
+}});
+for (const file of files) {
+  t.describe(path.relative(process.cwd(), file), async () => {
+    // Node can report a root after-hook failure but still exit 0 on an
+    // empty suite. Check each file inside its own suite, including mixtures
+    // of valid and empty files. Node runs sibling suites sequentially.
+    let start;
+    t.before(() => { start = ran; });
+    t.after(() => {
+      restoreAllMocks();
+      unstubAllGlobals();
+      mocks.clear();
+      if (!pattern && ran === start) {
+        process.exitCode = 1;
+        throw Error(`No runnable tests registered in ${file}. ${hint}`);
+      }
+    });
+    await import(pathToFileURL(file).href);
+  });
+}
+if (pattern) t.after(() => {
+  if (!ran) {
+    process.exitCode = 1;
+    throw Error(`No runnable tests matched ${pattern}.`);
+  }
+});
+"##

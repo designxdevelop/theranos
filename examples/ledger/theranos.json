@@ -1,0 +1,28 @@
+{
+  "$schema": "../../theranos.schema.json",
+  "name": "One drop, nine languages",
+  "panels": [
+    {
+      "name": "Independent audit",
+      "reference": "Python",
+      "targets": [
+        { "name": "Python", "run": ["python3", "sum.py"] },
+        { "name": "JavaScript", "run": ["node", "sum.mjs"] },
+        { "name": "Ruby", "run": ["ruby", "sum.rb"] },
+        { "name": "Blood", "framework": "blood-bin", "cwd": "blood" },
+        { "name": "C", "framework": "c", "args": ["sum.c"] },
+        { "name": "C++", "framework": "cpp", "args": ["sum.cpp"] },
+        { "name": "Go", "framework": "go-bin", "args": ["sum.go"] },
+        { "name": "Rust", "framework": "rust-bin", "args": ["sum.rs"] },
+        { "name": "Swift", "framework": "swift-bin", "args": ["sum.swift"] }
+      ],
+      "samples": [
+        { "name": "A single deposit", "args": ["125"], "stdout": "125" },
+        { "name": "Three entries", "args": ["1000", "-300", "25"] },
+        { "name": "The missing cent", "args": ["9007199254740992", "1"], "boundary": true, "stdout": "9007199254740993" },
+        { "name": "Imaginary funding", "args": ["unicorn"], "exit": 2, "stderr": "expected integer cents" },
+        { "name": "No fractional cents", "args": ["1.5"], "exit": 2, "stdout": "", "stderr": "expected integer cents", "boundary": true }
+      ]
+    }
+  ]
+}

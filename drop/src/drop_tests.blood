@@ -1,0 +1,33 @@
+namespace drop
+
+priv fn resting() -> Vec<f32> {
+    let data: Vec<f32> = []
+    for _ in 0..2 * N { data.push(0.0) }
+    data
+}
+
+test "[O+] a resting drop does not invent a wave" {
+    let state = resting()
+    assert step(mut state[..], 0.5, 0.5, 0.0) == 0.0
+}
+
+test "[AB+] the ripple crosses the seam symmetrically" {
+    let state = resting()
+    assert step(mut state[..], 0.0, 0.5, 0.04) > 0.03
+    let index = W * (H / 2)
+    assert state[index + W - 1] > 0.0
+    assert std.f32.abs(state[index + 1] - state[index + W - 1]) < 0.00001
+}
+
+test "[B+] repeated pulses stay bounded and dissipate" {
+    let state = resting()
+    for _ in 0..32 { assert step(mut state[..], 0.1, 0.4, 0.1) <= 0.22 }
+    for _ in 0..480 { let _ = step(mut state[..], 0.0, 0.0, 0.0) }
+    assert step(mut state[..], 0.0, 0.0, 0.0) < 0.001
+}
+
+test "[B-] a partial state buffer is left alone" {
+    let state: [f32; 1] = [1.0]
+    assert step(mut state[..], 0.0, 0.0, 0.04) == -1.0
+    assert state[0] == 1.0
+}

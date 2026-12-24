@@ -1,0 +1,212 @@
+namespace theranos
+
+// Project markers take precedence over individual test files. Each detected
+// runner owns just its language in its subtree, so a Go module can contain a
+// separate web app without rediscovering all the Go tests as individual files.
+priv fn ignored_dir(name: str) -> bool {
+    if name.starts_with(".") { return true }
+    match name {
+        "node_modules" | "vendor" | "target" | "dist" | "build" | "coverage" |
+        "__pycache__" | "venv" | "out" | "bin" | "obj" | "DerivedData" | "Pods" |
+        "deps" | "_build" | "site-packages" => true,
+        _ => false,
+    }
+}
+
+priv fn has_prefix(files: Set<str>, prefix: str) -> bool {
+    for file in files.items_view() { if file.starts_with(prefix) { return true } }
+    false
+}
+
+priv fn has_suffix(files: Set<str>, suffix: str) -> bool {
+    for file in files.items_view() { if file.ends_with(suffix) { return true } }
+    false
+}
+
+priv fn marked(files: Set<str>, dir: str, file: str, token: str) -> bool
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    files.contains(file) && read_text(std.path.join(dir, file))?.contains(token)
+}
+
+priv fn suite_at(id: str, relative: str) -> Suite {
+    let name = if relative.is_empty() { id.clone() } else { "$relative · $id" }
+    Suite { framework: id.clone(), name, cwd: relative.clone() }
+}
+
+@derive(std.Json)
+priv struct Scripts {
+    @std.Json(rename: "test")
+    command: str = "",
+    pretest: str = "",
+    posttest: str = "",
+}
+
+@derive(std.Json)
+priv struct PackageInfo {
+    scripts: Scripts = Scripts {},
+    dependencies: Map<str, str> = Map.new(),
+    devDependencies: Map<str, str> = Map.new(),
+    packageManager: str = "",
+}
+
+// A plain runner plus literal arguments can use the bundled or fetched engine
+// when the executable is missing. Keep shell syntax and lifecycle hooks with
+// the package manager that owns them.
+priv fn simple_script(script: str, rel: str) -> Option<Suite> {
+    for ch in script.chars() {
+        if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') { continue }
+        if ch == ' ' || ch == 9 || ch == '-' || ch == '_' || ch == '.' || ch == '/' ||
+            ch == ':' || ch == '@' || ch == '=' || ch == ',' { continue }
+        return .None
+    }
+    let parts = std.text.split_whitespace(script)
+    if parts.is_empty() { return .None }
+    let first = parts[0]
+    let arg = parts.get(1) ?? ""
+    let start = match first {
+        "jest" => if arg == "--ci" { 2u64 } else { 1u64 },
+        "vitest" => if arg == "run" || arg == "--run" { 2u64 } else if arg.is_empty() { 1u64 } else { return .None },
+        "mocha" | "ava" | "jasmine" => 1u64,
+        "bun" | "playwright" => if arg == "test" { 2u64 } else { return .None },
+        "node" => if arg == "--test" { 2u64 } else { return .None },
+        "cypress" => if arg == "run" { 2u64 } else { return .None },
+        _ => return .None,
+    }
+    let s = suite_at(first, rel)
+    s.args = parts.slice(start, parts.len())
+    .Some(s)
+}
+
+priv fn js_suites(dir: str, rel: str, files: Set<str>) -> Vec<Suite>
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let pkg = PackageInfo {}
+    if files.contains("package.json") {
+        let path = std.path.join(dir, "package.json")
+        let text = read_text(path)?
+        pkg = std.json.decode<PackageInfo>(text) catch {
+            bad => fail problem("$path: ${bad.format_in(text)}"),
+        }
+    }
+    let script = pkg.scripts.command.trim()
+    let recursive = script == "theranos" || script.starts_with("theranos ") || script.starts_with("theranos\t")
+    if !script.is_empty() && !script.contains("no test specified") && !recursive {
+        if pkg.scripts.pretest.is_empty() && pkg.scripts.posttest.is_empty() {
+            if simple_script(script, rel) is .Some(suite) { return [suite.clone()] }
+        }
+        // Preserve custom scripts, including any pre/post hooks, in the
+        // project's own package manager. Never interpret this text ourselves.
+        let pm = if pkg.packageManager.starts_with("pnpm@") || files.contains("pnpm-lock.yaml") { "pnpm" }
+            else if pkg.packageManager.starts_with("yarn@") || files.contains("yarn.lock") { "yarn" }
+            else if pkg.packageManager.starts_with("bun@") || files.contains("bun.lock") || files.contains("bun.lockb") { "bun" }
+            else { "npm" }
+        let suite = suite_at("$pm test", rel)
+        suite.framework = ""
+        suite.run = [pm, "run", "test"]
+        return [suite]
+    }
+    let result: Vec<Suite> = []
+    if files.contains("deno.json") || files.contains("deno.jsonc") { result.push(suite_at("deno", rel)) }
+    let choices: Vec<str> = ["vitest", "jest", "mocha", "ava", "jasmine", "playwright", "cypress"]
+    for id in choices {
+        let dependency = if id == "playwright" { "@playwright/test" } else { id.clone() }
+        let configured = has_prefix(files, "$id.config.") || (id == "mocha" && has_prefix(files, ".mocharc"))
+        if configured || pkg.devDependencies.contains(dependency) || pkg.dependencies.contains(dependency) {
+            result.push(suite_at(id, rel))
+        }
+    }
+    if result.is_empty() && files.contains("bunfig.toml") { result.push(suite_at("bun", rel)) }
+    result
+}
+
+priv fn python_id(dir: str, files: Set<str>) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if files.contains("pytest.ini") || files.contains("pytest.toml") || files.contains(".pytest.ini")
+        || marked(files, dir, "pyproject.toml", "pytest")? || marked(files, dir, "requirements.txt", "pytest")?
+        || marked(files, dir, "setup.cfg", "[tool:pytest]")? || marked(files, dir, "tox.ini", "[pytest]")? {
+        return "pytest"
+    }
+    if files.contains("manage.py") && marked(files, dir, "manage.py", "django")? { return "django" }
+    if files.contains("nose2.cfg") { return "nose2" }
+    ""
+}
+
+priv fn project(mut out: Vec<Suite>, mut covered: Set<str>, lang: str, id: str, rel: str) {
+    if !id.is_empty() && covered.insert(lang.clone()) { out.push(suite_at(id, rel)) }
+}
+
+priv fn projects(mut out: Vec<Suite>, mut covered: Set<str>, dir: str, rel: str, files: Set<str>)
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if !covered.contains("js") {
+        let js = js_suites(dir, rel, files)?
+        if !js.is_empty() {
+            let _ = covered.insert("js")
+            out.append_move(move js)
+        }
+    }
+    if !covered.contains("py") { project(mut out, mut covered, "py", python_id(dir, files)?, rel) }
+    if files.contains("package.blood") || files.contains("workspace.blood") {
+        project(mut out, mut covered, "blood", "blood", rel)
+    }
+    if files.contains("go.mod") { project(mut out, mut covered, "go", "go", rel) }
+    if files.contains("Cargo.toml") { project(mut out, mut covered, "rust", "cargo", rel) }
+    if files.contains("Package.swift") { project(mut out, mut covered, "swift", "swift", rel) }
+    if files.contains("build.zig") { project(mut out, mut covered, "zig", "zig", rel) }
+    if files.contains("mix.exs") { project(mut out, mut covered, "mix", "mix", rel) }
+    if files.contains("build.sbt") { project(mut out, mut covered, "sbt", "sbt", rel) }
+    if files.contains("pom.xml") { project(mut out, mut covered, "jvm", "maven", rel) }
+    if files.contains("build.gradle") || files.contains("build.gradle.kts") {
+        project(mut out, mut covered, "jvm", "gradle", rel)
+    }
+    if has_suffix(files, ".sln") || has_suffix(files, ".slnx") || has_suffix(files, "Tests.csproj")
+        || has_suffix(files, "Tests.fsproj") || has_suffix(files, "Test.csproj") {
+        project(mut out, mut covered, "dotnet", "dotnet", rel)
+    }
+    if files.contains("pubspec.yaml") {
+        let id = if marked(files, dir, "pubspec.yaml", "flutter:")? { "flutter" } else { "dart" }
+        project(mut out, mut covered, "dart", id, rel)
+    }
+    if files.contains(".rspec") || marked(files, dir, "Gemfile", "rspec")? {
+        project(mut out, mut covered, "ruby", "rspec", rel)
+    } else if marked(files, dir, "Gemfile", "minitest")? {
+        project(mut out, mut covered, "ruby", "minitest", rel)
+    }
+    if marked(files, dir, "composer.json", "pestphp/pest")? {
+        project(mut out, mut covered, "php", "pest", rel)
+    } else if files.contains("phpunit.xml") || files.contains("phpunit.xml.dist") || marked(files, dir, "composer.json", "phpunit/phpunit")? {
+        project(mut out, mut covered, "php", "phpunit", rel)
+    }
+    if files.contains("CTestTestfile.cmake") || (files.contains("CMakeLists.txt") && exists(dir, "build/CTestTestfile.cmake")?) {
+        let work = if files.contains("CTestTestfile.cmake") { rel.clone() } else { std.path.join(rel, "build") }
+        project(mut out, mut covered, "cpp", "ctest", work)
+        let _ = covered.insert("c")
+    }
+}
+
+priv fn walk(mut out: Vec<Suite>, root: str, rel: str, inherited: Set<str>, depth: u64)
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if depth > 64 { fail problem("discovery depth exceeded at $rel; use a manifest to narrow the search") }
+    let dir = std.path.join(root, rel)
+    let entries = std.sys.Fs.list(dir)?
+    let files: Set<str> = Set.new()
+    for entry in entries {
+        if entry.kind == .File { let _ = files.insert(entry.name.clone()) }
+    }
+    let covered = inherited.clone()
+    projects(mut out, mut covered, dir, rel, files)?
+    for entry in entries {
+        let path = std.path.join(rel, entry.name)
+        if entry.kind == .Dir && !ignored_dir(entry.name) {
+            walk(mut out, root, path, covered, depth + 1)?
+        } else if entry.kind == .File && looks_like_test(entry.name) && !entry.name.starts_with(".") {
+            let lang = language(entry.name)
+            if !lang.is_empty() && !covered.contains(lang) {
+                out.push(file_suite(root, path, false)?)
+            }
+        }
+    }
+}
+
+priv fn discover(root: str) -> Manifest needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let suites: Vec<Suite> = []
+    walk(mut suites, root, "", Set.new(), 0)?
+    Manifest { name: "Discovered tests", suites }
+}

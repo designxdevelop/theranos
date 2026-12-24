@@ -1,0 +1,126 @@
+namespace theranos
+
+// The sign describes the input contract. It never changes with the verdict.
+@derive(std.Json)
+priv struct BloodType {
+    id: str,
+    family: str,
+    meaning: str,
+}
+
+priv fn blood_types() -> Vec<BloodType> {
+    [
+        BloodType { id: "A+", family: "Assertion", meaning: "Accept input and check the output" },
+        BloodType { id: "A-", family: "Assertion", meaning: "Reject input with a specific diagnostic" },
+        BloodType { id: "B+", family: "Boundary", meaning: "Accept an edge case" },
+        BloodType { id: "B-", family: "Boundary", meaning: "Reject an out-of-range value" },
+        BloodType { id: "AB+", family: "Agreement", meaning: "Match a reference on accepted input" },
+        BloodType { id: "AB-", family: "Agreement", meaning: "Match a reference on rejected input" },
+        BloodType { id: "O+", family: "Ordinary", meaning: "Expect a successful exit" },
+        BloodType { id: "O-", family: "Ordinary", meaning: "Expect a specific nonzero exit" },
+    ]
+}
+
+priv fn type_listing(json: bool) -> str {
+    let groups = blood_types()
+    if json { return "${std.json.encode_pretty(groups)}\n" }
+    let out = "theranos · blood types\n\n"
+    for group in groups { out.push("  ${pad(group.id, 4)} ${pad(group.family, 11)} ${group.meaning}\n") }
+    out.push("\n  + accepts · - rejects · both can pass\n")
+    out.push("  theranos --type B+ demo\n  theranos --type AB+ blood   # Blood tests named \"[AB+] …\"\n")
+    out
+}
+
+priv fn parse_group(text: str) -> str fails { Problem } {
+    let key = text.upper().replace("−", "-")
+    for item in blood_types() { if item.id == key { return key } }
+    fail problem("unknown blood type '$text'; see theranos types")
+}
+
+priv fn classify(expect: Expected, boundary: bool, agreement: bool) -> str {
+    let group = if agreement { "AB" }
+        else if boundary { "B" }
+        else if expect.stdout.is_some() || expect.stderr.is_some() { "A" }
+        else { "O" }
+    if expect.exit == 0 { "$group+" } else { "$group-" }
+}
+
+priv fn parse_shard(value: str) -> (u64, u64) fails { Problem } {
+    let parts = value.split("/")
+    if parts.len() == 2 {
+        let i = std.num.parse_u64(parts[0]) ?? 0
+        let n = std.num.parse_u64(parts[1]) ?? 0
+        if i > 0 && i <= n { return (i - 1, n) }
+    }
+    fail problem("invalid shard '$value'; use --shard I/N with 1 <= I <= N")
+}
+
+// Match by the three validated labels. Never trust a report to supply an
+// executable, arguments, expected output or working directory.
+priv fn identity(check: Check) -> str {
+    "${check.panel}\0${check.name}\0${check.target}"
+}
+
+priv struct Failures {
+    names: Set<str> = Set.new(),
+    tests: Map<str, Vec<str>> = Map.new(),
+}
+
+priv fn failed_names(path: str) -> Failures needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let text = read_text(path)?
+    let previous = std.json.decode<Report>(text) catch {
+        bad => fail problem("$path: invalid Theranos report: ${bad.format_in(text)}"),
+    }
+    let failures = Failures {}
+    for result in previous.results {
+        if result.status == .Pass { continue }
+        let key = identity(result.check)
+        let _ = failures.names.insert(key.clone())
+        if !result.check.blood_test.is_empty() {
+            let tests = failures.tests.remove(key) ?? []
+            tests.push(result.check.blood_test.clone())
+            failures.tests.insert(key.clone(), move tests)
+        }
+    }
+    if failures.names.len() == 0 { fail problem("$path: no failures to rerun") }
+    failures
+}
+
+// A panel sample is indivisible for sharding. A failed challenger brings
+// along its reference even if that reference passed in the old report.
+priv fn select_checks(mut plan: Plan, opts: Options) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if opts.blood_type.is_none() && opts.shard.is_none() && opts.rerun_failed.is_none() { return }
+    let wanted = if opts.blood_type is .Some(text) { parse_group(text)? } else { "" }
+    let (shard, count) = if opts.shard is .Some(value) { parse_shard(value)? } else { (0u64, 1u64) }
+    let failed = if opts.rerun_failed is .Some(file) { failed_names(file)? } else { Failures {} }
+    let keep: Set<u64> = Set.new()
+    let group = 0u64
+    for i in 0..plan.checks.len() {
+        let check = plan.checks[i]
+        if i > 0 && (check.panel.is_empty() || check.panel != plan.checks[i - 1].panel
+            || check.name != plan.checks[i - 1].name) { group += 1 }
+        if group % count != shard { continue }
+        if opts.rerun_failed.is_some() && !failed.names.contains(identity(check)) { continue }
+        if !wanted.is_empty() && check.blood_type != wanted && !(check.framework == "blood" && check.panel.is_empty()) { continue }
+        let _ = keep.insert(i)
+        if check.reference is .Some(index) { let _ = keep.insert(index) }
+    }
+    let checks: Vec<Check> = []
+    let baseline = 0u64
+    for i in 0..plan.checks.len() {
+        if !keep.contains(i) { continue }
+        let check = plan.checks[i].clone()
+        if check.reference.is_some() { check.reference = .Some(baseline) }
+        else { baseline = checks.len() }
+        if check.framework == "blood" && check.panel.is_empty() && !wanted.is_empty() {
+            if check.run.contains("-k") { fail problem("choose --type or Blood's -k filter") }
+            check.blood_type = wanted.clone()
+            check.run.push("-k")
+            check.run.push("[$wanted]")
+        }
+        if failed.tests.get_view(identity(check)) is .Some(tests) && !select_blood(mut check, tests)? { continue }
+        checks.push(move check)
+    }
+    if checks.is_empty() { fail problem("no checks in this selection; check --type, --shard and --rerun-failed") }
+    plan.checks = move checks
+}

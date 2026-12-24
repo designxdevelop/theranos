@@ -1,0 +1,236 @@
+namespace theranos
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Expected {
+    exit: u8 = 0,
+    stdout: Option<str> = .None,
+    stderr: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct Check {
+    name: str,
+    // Keep the suite identity separate from Blood's fully qualified test name.
+    @std.Json(omit_empty)
+    blood_test: str = "",
+    @std.Json(omit_empty)
+    blood_selection: Vec<str> = [],
+    panel: str = "",
+    target: str = "",
+    framework: str = "",
+    engine: str = "native",
+    blood_type: str = "O+",
+    cwd: str,
+    run: Vec<str>,
+    @std.Json(omit_empty)
+    binary_args: Vec<str> = [],
+    // Only the final sample arguments may change during reduction. Compiler
+    // switches and target arguments are never candidates.
+    @std.Json(omit_empty)
+    sample_args: Vec<str> = [],
+    @std.Json(omit_empty)
+    seed: Option<u64> = .None,
+    @std.Json(omit_empty)
+    ranges: Vec<IntegerRange> = [],
+    // Inline text is available in the plan. Reports retain just the byte count.
+    @std.Json(omit_empty)
+    stdin: Option<str> = .None,
+    @std.Json(omit_empty)
+    stdin_bytes: Option<u64> = .None,
+    timeout_ms: u64 = DEFAULT_TIMEOUT,
+    expected: Expected = Expected {},
+    // Index in the filtered plan. A reference always comes before its peers.
+    reference: Option<u64> = .None,
+}
+
+@derive(std.Json)
+priv struct Plan {
+    name: str,
+    source: str,
+    checks: Vec<Check> = [],
+}
+
+priv fn valid_label(label: str, field: str) fails { Problem } {
+    if label.trim().is_empty() { fail problem("$field needs a nonempty name") }
+    for ch in label.chars() {
+        if ch < 32 || (ch >= 127 && ch <= 159) {
+            fail problem("$field name contains a control character")
+        }
+    }
+}
+
+priv fn unique(mut names: Set<str>, name: str, field: str) fails { Problem } {
+    valid_label(name, field)?
+    if !names.insert(name.clone()) { fail problem("duplicate $field name: '$name'") }
+}
+
+priv fn check_args(args: Vec<str>, name: str) fails { Problem } {
+    for arg in args {
+        if arg.contains("\0") { fail problem("'$name': arguments cannot contain NUL") }
+    }
+}
+
+priv fn compiled(id: str) -> bool {
+    match id {
+        "c" | "cpp" | "rust" | "blood-bin" | "go-bin" | "rust-bin" | "swift-bin" => true,
+        _ => false,
+    }
+}
+
+priv fn compile_suite(suite: Suite, root: str, opts: Options) -> Check
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if suite.framework.is_empty() == suite.run.is_empty() {
+        fail problem("suite '${suite.name}': specify exactly one of 'framework' or a nonempty 'run' array")
+    }
+    if suite.cwd.contains("\0") { fail problem("cwd cannot contain NUL") }
+    let cwd = if suite.cwd == "." || suite.cwd.is_empty() { root.clone() } else { std.path.join(root, suite.cwd) }
+    let run = if suite.framework.is_empty() {
+        suite.run.clone()
+    } else {
+        native_command(suite.framework, root, cwd)?
+    }
+    if run.is_empty() || run[0].trim().is_empty() { fail problem("missing executable for '${suite.name}'") }
+    let name = if !suite.name.is_empty() { suite.name.clone() }
+        else if !suite.framework.is_empty() { suite.framework.clone() }
+        else { run[0].clone() }
+    valid_label(name, "suite")?
+    // An explicit Go package selection replaces the default recursive glob.
+    if suite.framework == "go" && !suite.args.is_empty() {
+        run.truncate(2)
+    }
+    // unittest accepts dotted tests and filenames. Only insert "discover"
+    // for the default and its discovery-specific start/pattern flags.
+    if suite.framework == "unittest" && !suite.args.is_empty() {
+        let discover = suite.args.any { arg =>
+            arg == "-s" || arg == "-p" || arg == "-t" || arg.starts_with("--start-directory") ||
+                arg.starts_with("--pattern") || arg.starts_with("--top-level-directory")
+        }
+        if suite.args[0] == "discover" || !discover { run.truncate(3) }
+    }
+    let binary_args: Vec<str> = []
+    if compiled(suite.framework) {
+        let prefix = run.len()
+        let runtime = false
+        for arg in suite.args {
+            if runtime { binary_args.push(arg.clone()) }
+            else if arg == "--" { runtime = true }
+            else { run.push(arg.clone()) }
+        }
+        if run.len() == prefix && suite.framework != "blood-bin" {
+            fail problem("${suite.framework} needs a source file or package")
+        }
+        check_args(binary_args, name)?
+    } else {
+        run.append_cloned(suite.args)
+    }
+    check_args(run, name)?
+    let timeout = suite.timeout_ms ?? DEFAULT_TIMEOUT
+    check_timeout(timeout)?
+    let check = Check {
+        name, framework: suite.framework.clone(), cwd, run, binary_args, stdin: suite.stdin.clone(),
+        timeout_ms: opts.timeout ?? timeout,
+    }
+    if suite.expect is .Some(expect) { check.expected = expect.clone() }
+    check.blood_type = classify(check.expected, false, false)
+    check
+}
+
+priv fn matches_filter(check: Check, needle: str) -> bool {
+    needle.is_empty() || check.name.lower().contains(needle)
+        || check.panel.lower().contains(needle) || check.target.lower().contains(needle)
+        || check.framework.lower().contains(needle)
+}
+
+priv fn instantiate(base: Check, panel: Panel, sample: Sample, seed: Option<u64>) -> Check {
+    let run = base.run.clone()
+    let binary_args = base.binary_args.clone()
+    if compiled(base.framework) { binary_args.append_cloned(sample.args) }
+    else { run.append_cloned(sample.args) }
+    let expected = Expected { exit: sample.exit, stdout: sample.stdout.clone(), stderr: sample.stderr.clone() }
+    let agreement = !panel.reference.is_empty() && sample.stdout.is_none()
+    let ranges = if seed.is_some() && panel.generate is .Some(g) { g.args.clone() } else { [] }
+    Check {
+        name: sample.name.clone(), panel: panel.name.clone(), target: base.name.clone(),
+        framework: base.framework.clone(), cwd: base.cwd.clone(), run, binary_args, timeout_ms: base.timeout_ms,
+        sample_args: sample.args.clone(), seed, ranges,
+        stdin: sample.stdin.clone(), blood_type: classify(expected, sample.boundary, agreement), expected,
+    }
+}
+
+priv fn add_panel(mut plan: Plan, panel: Panel, root: str, opts: Options, needle: str)
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if panel.targets.is_empty() || (panel.samples.is_empty() && panel.generate.is_none()) {
+        fail problem("panel '${panel.name}' needs targets and samples or generate")
+    }
+    let targets: Vec<Check> = []
+    let names: Set<str> = Set.new()
+    let baseline: Option<u64> = .None
+    for target in panel.targets {
+        if target.expect.is_some() { fail problem("put assertions on panel samples, not targets") }
+        if target.stdin.is_some() { fail problem("put stdin on panel samples so each target gets the same input") }
+        let check = compile_suite(target, root, opts)?
+        unique(mut names, check.name, "target")?
+        if check.name == panel.reference { baseline = .Some(targets.len()) }
+        targets.push(move check)
+    }
+    if !panel.reference.is_empty() && (baseline.is_none() || targets.len() < 2) {
+        fail problem("panel '${panel.name}': reference '${panel.reference}' needs to name one of at least two targets")
+    }
+    let samples: Set<str> = Set.new()
+    let (first, count) = generator_window(panel, opts)?
+    for i in 0..panel.samples.len() + count {
+        let seed: Option<u64> = if i < panel.samples.len() { .None } else { .Some(first + (i - panel.samples.len())) }
+        let sample = if seed is .Some(n) && panel.generate is .Some(g) { generate_sample(g, n) } else { panel.samples[i].clone() }
+        unique(mut samples, sample.name, "sample")?
+        check_args(sample.args, sample.name)?
+        let selected: Vec<Check> = []
+        for target in targets {
+            let check = instantiate(target, panel, sample, seed)
+            if matches_filter(check, needle) { selected.push(move check) }
+        }
+        if selected.is_empty() { continue }
+        let ref_index: Option<u64> = .None
+        if baseline is .Some(index) && sample.stdout.is_none() {
+            ref_index = .Some(plan.checks.len())
+            plan.checks.push(instantiate(targets[index], panel, sample, seed))
+        }
+        for check in move selected {
+            if ref_index.is_some() && check.target == panel.reference { continue }
+            check.reference = ref_index
+            plan.checks.push(move check)
+        }
+    }
+}
+
+priv fn compile_plan(manifest: Manifest, root: str, source: str, opts: Options) -> Plan
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    valid_label(manifest.name, "manifest")?
+    let plan = Plan { name: manifest.name.clone(), source: source.clone() }
+    let needle = opts.filter.lower()
+    let suites: Set<str> = Set.new()
+    let panels: Set<str> = Set.new()
+    for suite in manifest.suites {
+        let check = compile_suite(suite, root, opts)?
+        unique(mut suites, check.name, "suite")?
+        if matches_filter(check, needle) { plan.checks.push(move check) }
+        else if manifest.suites.len() == 1 && manifest.panels.is_empty() && check.framework == "blood" {
+            if check.run.contains("-k") { fail problem("choose the Theranos filter or Blood's -k") }
+            check.run.push("-k")
+            check.run.push(opts.filter.clone())
+            plan.checks.push(move check)
+        }
+    }
+    for panel in manifest.panels {
+        unique(mut panels, panel.name, "panel")?
+        add_panel(mut plan, panel, root, opts, needle)?
+    }
+    if (opts.seed.is_some() || opts.cases.is_some()) && !(manifest.panels.any { p => p.generate.is_some() }) {
+        fail problem("--seed and --cases need a panel with generate; use theranos blood --seed N for a Blood test")
+    }
+    if plan.checks.is_empty() {
+        if !needle.is_empty() { fail problem("no checks match '${opts.filter}'") }
+        fail problem("no tests found in $source; try theranos init, -f FRAMEWORK or theranos -- COMMAND")
+    }
+    plan
+}

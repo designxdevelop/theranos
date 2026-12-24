@@ -1,0 +1,134 @@
+namespace theranos
+
+// Manifests are strict: a misspelled assertion must never become a pass.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Suite {
+    @std.Json(omit_empty)
+    name: str = "",
+    @std.Json(omit_empty)
+    framework: str = "",
+    @std.Json(omit_empty)
+    run: Vec<str> = [],
+    @std.Json(omit_empty)
+    args: Vec<str> = [],
+    @std.Json(omit_empty)
+    stdin: Option<str> = .None,
+    @std.Json(omit_empty)
+    cwd: str = "",
+    @std.Json(omit_empty)
+    timeout_ms: Option<u64> = .None,
+    @std.Json(omit_empty)
+    expect: Option<Expected> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Sample {
+    name: str,
+    args: Vec<str> = [],
+    @std.Json(omit_empty)
+    stdin: Option<str> = .None,
+    exit: u8 = 0,
+    boundary: bool = false,
+    @std.Json(omit_empty)
+    stdout: Option<str> = .None,
+    @std.Json(omit_empty)
+    stderr: Option<str> = .None,
+}
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
+priv struct IntegerRange {
+    min: i64,
+    max: i64,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Generator {
+    seed: u64 = 0,
+    count: u64 = 32,
+    args: Vec<IntegerRange>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Panel {
+    name: str,
+    targets: Vec<Suite>,
+    samples: Vec<Sample> = [],
+    @std.Json(omit_empty)
+    generate: Option<Generator> = .None,
+    @std.Json(omit_empty)
+    reference: str = "",
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Manifest {
+    @std.Json(rename: r#"$schema"#, omit_empty)
+    schema: str = "",
+    name: str = "Test run",
+    @std.Json(omit_empty)
+    suites: Vec<Suite> = [],
+    @std.Json(omit_empty)
+    panels: Vec<Panel> = [],
+}
+
+priv fn parse_manifest(text: str, path: str) -> Manifest fails { Problem } {
+    std.json.decode<Manifest>(text) catch {
+        bad => fail problem("$path: ${bad.format_in(text)}"),
+    }
+}
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    std.sys.Fs.read_text(path) catch {
+        std.Malformed { at } => fail problem("$path: invalid UTF-8 at byte $at"),
+        _ => ?,
+    }
+}
+
+priv fn write_manifest(path: str, manifest: Manifest) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.json.encode_pretty(manifest)
+    text.push("\n")
+    // Exclusive create also refuses existing symlinks, even broken ones.
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    std.sys.Fs.write_all(fd, text) catch {
+        err => {
+            std.sys.Fs.close_quiet(move fd)
+            fail err
+        },
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+// Same inputs, real runtimes. JS numbers lose the last cent at 2^53 + 1.
+// The generated starter uses BigInt so it starts green.
+priv fn ledger_demo(broken: bool) -> Manifest {
+    let js = if broken {
+        "console.log(process.argv.slice(1).reduce((a, x) => a + Number(x), 0))"
+    } else {
+        "console.log(String(process.argv.slice(1).reduce((a, x) => a + BigInt(x), 0n)))"
+    }
+    let targets: Vec<Suite> = [
+        Suite { name: "Python", run: ["python3", "-c", "import sys; print(sum(map(int, sys.argv[1:])))"] },
+        Suite { name: "JavaScript", run: ["node", "-e", js, "--"] },
+    ]
+    if broken {
+        targets.push(Suite { name: "Ruby", run: ["ruby", "-e", "puts ARGV.sum(&:to_i)", "--"] })
+    }
+    Manifest {
+        name: if broken { "Due diligence" } else { "First drop" },
+        panels: [Panel {
+            name: "Ledger · cents",
+            targets,
+            samples: [
+                Sample { name: "Seed round", args: ["1000", "250"], stdout: .Some("1250") },
+                Sample { name: "Refund", args: ["300", "-125"], stdout: .Some("175") },
+                Sample { name: "Actual revenue", args: ["50000", "-50000"], stdout: .Some("0") },
+                Sample { name: "The missing cent", args: ["9007199254740992", "1"], boundary: true, stdout: .Some("9007199254740993") },
+            ],
+        }],
+    }
+}

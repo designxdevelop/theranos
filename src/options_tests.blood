@@ -1,0 +1,45 @@
+namespace theranos
+
+test "[O+] the default invocation runs here with four workers" {
+    let opts = cli.parse<Options>([])?
+    let call = invocation(opts)?
+    assert call.action == .Test
+    assert call.path == "."
+    assert opts.jobs == 4
+    assert opts.repeat == 1
+    assert opts.timeout.is_none()
+    assert !opts.json
+}
+
+test "[A+] flags can surround a command and path" {
+    let opts = cli.parse<Options>(["-j", "2", "test", "a b", "--json", "-k", "Ruby", "--timeout=40", "--no-color"])?
+    assert invocation(opts)?.path == "a b"
+    assert opts.json && opts.no_color
+    assert opts.jobs == 2 && opts.filter == "Ruby"
+    assert opts.timeout == .Some(40)
+}
+
+test "[B-] impossible budgets and colliding reports are rejected" {
+    assert (try invocation(Options { jobs: 0 })).is_err()
+    assert (try invocation(Options { repeat: 101 })).is_err()
+    assert (try invocation(Options { timeout: .Some(0) })).is_err()
+    assert (try invocation(Options { timeout: .Some(std.u64.MAX) })).is_err()
+    assert (try invocation(Options { html: .Some("report"), junit: .Some("./report") })).is_err()
+    assert (try invocation(Options { words: ["demo", "path"] })).is_err()
+    assert (try invocation(Options { watch: true, json: true })).is_err()
+    assert (try invocation(Options { shard: .Some("0/2") })).is_err()
+    assert (try invocation(Options { shard: .Some("3/2") })).is_err()
+    assert (try invocation(Options { blood_type: .Some("C+") })).is_err()
+}
+
+test "[A+] runner options stay on their side of the boundary" {
+    let raw = parse_args(["--json", "--", "some runner", "--help", "-k", "a b"])?
+    assert raw.direct && raw.options.json && raw.forward.len() == 4
+    let framework_input = parse_args(["-k", "pytest", "pytest", "-k", "case", "--help"])?
+    assert framework_input.options.framework == .Some("pytest")
+    assert framework_input.options.filter == "pytest"
+    assert framework_input.forward[0] == "-k" && framework_input.forward[2] == "--help"
+    let forced = parse_args(["-f", "jest", "web", "--", "--runInBand"])?
+    assert forced.options.words[0] == "web"
+    assert !forced.direct && forced.forward[0] == "--runInBand"
+}

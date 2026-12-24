@@ -1,0 +1,43 @@
+namespace theranos
+
+@derive(std.Json)
+priv struct Probe {
+    cwd: str,
+    engine: str,
+    program: str,
+    ready: bool,
+}
+
+// Deliberately skip subprocess probes. Importing a project module, evaluating
+// a wrapper script or asking a package manager to resolve a tool can run code.
+priv fn diagnose(plan: Plan, json: bool) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let probes: Vec<Probe> = []
+    let seen: Set<str> = Set.new()
+    let missing = 0u64
+    for check in plan.checks {
+        let tools: Vec<str> = if check.engine == "temporary" {
+            if check.framework == "pytest" || check.framework == "nose2" { ["uv"] } else { ["npm", "node"] }
+        } else if check.engine == "builtin" && js_compat(check.framework) { ["node"] }
+        else { [check.run[0].clone()] }
+        for program in tools {
+            if !seen.insert("${check.cwd}\0${check.engine}\0$program") { continue }
+            let cmd = std.sys.command(program.clone())
+            std.sys.in_dir(mut cmd, check.cwd)
+            let ready = available(cmd)
+            if !ready { missing += 1 }
+            probes.push(Probe { cwd: check.cwd.clone(), engine: check.engine.clone(), program: program.clone(), ready })
+        }
+    }
+    if json { write_console("${std.json.encode_pretty(probes)}\n", true, false)? }
+    else {
+        let text = "theranos · executable check\n\n"
+        for probe in probes {
+            let state = if probe.ready { "FOUND" } else { "MISSING" }
+            text.push("  ${pad(state, 7)}  ${pad(probe.program, 14)} ${pad(probe.engine, 10)} ${probe.cwd}\n")
+        }
+        text.push("\n  $missing missing · versions, imports and plugins are checked only when you run tests.\n")
+        write_console(clean(text), false, false)?
+    }
+    if missing == 0 { 0 } else { 1 }
+}

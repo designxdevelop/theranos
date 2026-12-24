@@ -1,0 +1,197 @@
+namespace theranos
+
+priv const MAX_JOBS: u64 = 32
+priv const MAX_REPEATS: u64 = 100
+priv const MAX_TIMEOUT: u64 = 86_400_000
+priv const DEFAULT_TIMEOUT: u64 = 120_000
+
+@derive(cli.Command)
+@cli.Command(
+    name: "theranos",
+    about: "One drop. Many languages. Actual results.",
+    after_help: "Commands:\n  test [PATH…]  Run files, a manifest or a directory (default)\n  ID [ARGS…]    Run a framework directly, forwarding all following arguments\n  -- CMD…       Capture any test command in a Theranos report\n  exec CMD…     Run an installed command with its own streams and exit code\n  list [PATH…]  Show the plan without starting children\n  doctor [PATH…] Check for required executables without running tests\n  init [DIR]    Save discovered suites or a starter panel to theranos.json\n  frameworks    List runners and their commands\n  types         Explain the eight blood types\n  demo          Catch a real missing cent in three languages (exits 1)\n\nExamples:\n  theranos total.test.ts test_total.py total_test.cpp\n  theranos pytest -q tests/\n  theranos -f vitest ./web -- --coverage\n  theranos --type AB+ blood\n  theranos --html report.html demo\n  theranos -- cargo test --workspace\n  theranos exec vitest run --no-isolate\n\nOnly run projects you trust. Children inherit your environment.",
+)
+priv struct Options {
+    @cli.Command(positional, value_name: "COMMAND|PATH")
+    words: Vec<str> = [],
+    @cli.Command(short: "f", help: "Run one framework in a directory; pass its flags after --", value_name: "ID")
+    framework: Option<str> = .None,
+    @cli.Command(help: "Force the bundled compatibility runner where supported")
+    builtin: bool = false,
+    @cli.Command(help: "Require installed frameworks; disable compatibility mode")
+    native: bool = false,
+    @cli.Command(help: "Allow pinned, temporary npm/uv runners for missing frameworks")
+    fetch: bool = false,
+    @cli.Command(short: "k", help: "Match a panel, sample or target by substring", value_name: "TEXT")
+    filter: str = "",
+    @cli.Command(long: "type", help: "Select a blood type, e.g. A+, B-, AB+ or O- (see types)", value_name: "TYPE")
+    blood_type: Option<str> = .None,
+    @cli.Command(help: "Split by suite or sample for CI, numbering from 1", value_name: "I/N")
+    shard: Option<str> = .None,
+    @cli.Command(help: "Select prior failures by name from a JSON report", value_name: "FILE")
+    rerun_failed: Option<str> = .None,
+    @cli.Command(help: "Start generated panel samples at this seed", value_name: "N")
+    seed: Option<u64> = .None,
+    @cli.Command(help: "Override generated samples per panel (1–1000)", value_name: "N")
+    cases: Option<u64> = .None,
+    @cli.Command(help: "Reduce the first reproducible integer disagreement in a reference panel")
+    shrink: bool = false,
+    @cli.Command(help: "Replay a reduced comparison against the current manifest", value_name: "JSON")
+    replay: Option<str> = .None,
+    @cli.Command(help: "Read once and replay the same stdin to each check; use - for a pipe", value_name: "FILE")
+    input: Option<str> = .None,
+    @cli.Command(short: "j", help: "Concurrent processes (1–32)", value_name: "N")
+    jobs: u64 = 4,
+    @cli.Command(help: "Override each process deadline in ms (default 120000)", value_name: "MS")
+    timeout: Option<u64> = .None,
+    @cli.Command(help: "Run each check N times; flaky results fail (1–100)", value_name: "N")
+    repeat: u64 = 1,
+    @cli.Command(help: "Stop scheduling after the first failing batch")
+    fail_fast: bool = false,
+    @cli.Command(short: "w", help: "Rerun on source changes until interrupted")
+    watch: bool = false,
+    @cli.Command(help: "Save a JSON report without changing terminal output", value_name: "FILE")
+    json_file: Option<str> = .None,
+    @cli.Command(help: "Write a self-contained lab report", value_name: "FILE")
+    html: Option<str> = .None,
+    @cli.Command(help: "Write JUnit XML for CI", value_name: "FILE")
+    junit: Option<str> = .None,
+    @cli.Command(help: "Emit GitHub Actions error annotations on stderr")
+    github: bool = false,
+    @cli.Command(help: "Print machine-readable JSON to stdout")
+    json: bool = false,
+    @cli.Command(short: "v", help: "Show commands and output for passing checks too")
+    verbose: bool = false,
+    @cli.Command(help: "Disable terminal colors")
+    no_color: bool = false,
+}
+
+@derive(Copy, Eq)
+priv enum Action { Test, List, Doctor, Init, Demo, Frameworks, Types }
+
+priv struct Invocation {
+    action: Action,
+    path: str,
+    paths: Vec<str>,
+}
+
+priv struct Input {
+    options: Options,
+    forward: Vec<str> = [],
+    direct: bool = false,
+}
+
+// Hand an adapter the untouched tail (including such things as pytest's own
+// -k and --help). Blood's CLI parser still owns every Theranos option.
+priv fn parse_args(args: Vec<str>) -> Input fails { cli.Usage } {
+    let operand = false
+    let i = 0u64
+    while i < args.len() {
+        let word = args[i]
+        if word == "--" {
+            let options = cli.parse_versioned<Options>("theranos", VERSION, args.slice(0, i))?
+            let direct = options.framework.is_none()
+            return Input { options, direct, forward: args.slice(i + 1, args.len()) }
+        }
+        if word == "-f" || word == "--framework" || word == "--filter" || word == "-k"
+            || word == "--jobs" || word == "-j" || word == "--timeout" || word == "--repeat"
+            || word == "--junit" || word == "--html" || word == "--type" || word == "--shard"
+            || word == "--rerun-failed" || word == "--json-file" || word == "--input"
+            || word == "--seed" || word == "--cases" || word == "--replay" {
+            i += 2
+            continue
+        }
+        if !word.starts_with("-") && !operand {
+            operand = true
+            if (try framework(word)).is_ok() {
+                let options = cli.parse_versioned<Options>("theranos", VERSION, args.slice(0, i))?
+                if options.framework.is_none() {
+                    options.framework = .Some(word.clone())
+                    return Input { options, forward: args.slice(i + 1, args.len()) }
+                }
+            }
+        }
+        i += 1
+    }
+    Input { options: cli.parse_versioned<Options>("theranos", VERSION, args)? }
+}
+
+priv fn check_timeout(ms: u64) fails { Problem } {
+    if ms == 0 || ms > MAX_TIMEOUT {
+        fail problem("timeout must be 1–$MAX_TIMEOUT milliseconds")
+    }
+}
+
+priv fn invocation(opts: Options) -> Invocation fails { Problem } {
+    if (opts.builtin && opts.native) || (opts.fetch && (opts.builtin || opts.native)) {
+        fail problem("choose just one of --builtin, --native or --fetch")
+    }
+    if opts.jobs == 0 || opts.jobs > MAX_JOBS { fail problem("--jobs must be 1–$MAX_JOBS") }
+    if opts.repeat == 0 || opts.repeat > MAX_REPEATS { fail problem("--repeat must be 1–$MAX_REPEATS") }
+    if opts.timeout is .Some(ms) { check_timeout(ms)? }
+    let pos = 1u64
+    let action: Action = match opts.words.get(0) ?? "" {
+        "test" | "run" => .Test,
+        "exec" => fail problem("exec must come first; use theranos exec COMMAND or theranos [OPTIONS] -- COMMAND"),
+        "list" => .List,
+        "doctor" => .Doctor,
+        "init" => .Init,
+        "demo" => .Demo,
+        "frameworks" => .Frameworks,
+        "types" => .Types,
+        _ => { pos = 0; .Test },
+    }
+    if ((action == .Init || opts.framework.is_some()) && opts.words.len() > pos + 1)
+        || ((action is .Demo | .Frameworks | .Types) && opts.words.len() > pos) {
+        fail problem("unexpected argument; see theranos --help")
+    }
+    if opts.watch && (action != .Test || opts.json || opts.rerun_failed.is_some()) {
+        fail problem("--watch needs a test run; use --json-file instead of --json and omit --rerun-failed")
+    }
+    if opts.input is .Some(path) {
+        if action != .Test || path.is_empty() { fail problem("--input needs a test run and a file path or -") }
+        if opts.watch && path == "-" { fail problem("--watch requires a reusable input file; omit --input -") }
+    }
+    if opts.shrink && (action != .Test || opts.input.is_some()) {
+        fail problem("--shrink needs a reference panel without --input")
+    }
+    if opts.replay.is_some() && (opts.input.is_some() || opts.shard.is_some() || opts.rerun_failed.is_some() ||
+        !opts.filter.is_empty() || opts.blood_type.is_some() || opts.framework.is_some()) {
+        fail problem("--replay selects its own panel, sample, target and inputs")
+    }
+    if (opts.replay.is_some() || opts.seed.is_some() || opts.cases.is_some()) && !(action is .Test | .List | .Doctor) {
+        fail problem("--seed, --cases and --replay need a manifest")
+    }
+    if action is .List | .Doctor | .Init | .Frameworks | .Types {
+        if opts.html.is_some() || opts.junit.is_some() || opts.json_file.is_some() || opts.github || opts.repeat != 1 || opts.fail_fast {
+            fail problem("reports, repetitions and --fail-fast require a test run")
+        }
+    }
+    if action is .Init | .Frameworks | .Types {
+        if opts.shard.is_some() || opts.blood_type.is_some() || opts.rerun_failed.is_some() || !opts.filter.is_empty() {
+            fail problem("selection options require a test run or list")
+        }
+    }
+    if opts.blood_type is .Some(group) { let _ = parse_group(group)? }
+    if opts.shard is .Some(shard) { let _ = parse_shard(shard)? }
+    if !(action is .Test | .List | .Doctor) && opts.framework.is_some() {
+        fail problem("--framework works with test, list and doctor")
+    }
+    if action == .Init && (opts.json || !opts.filter.is_empty() || opts.timeout.is_some()) {
+        fail problem("init takes a directory and writes the complete manifest")
+    }
+    if opts.html is .Some(html) {
+        if html.is_empty() { fail problem("--html needs a file path") }
+        if opts.junit is .Some(xml) && std.path.normalize(xml) == std.path.normalize(html) {
+            fail problem("--html and --junit need different file paths")
+        }
+    }
+    if opts.junit is .Some(xml) && xml.is_empty() { fail problem("--junit needs a file path") }
+    if opts.json_file is .Some(json) && json.is_empty() { fail problem("--json-file needs a file path") }
+    let paths = opts.words.slice(pos, opts.words.len())
+    if paths.is_empty() { paths.push(".") }
+    for path in paths {
+        if path.is_empty() { fail problem("path must not be empty") }
+    }
+    Invocation { action, path: paths[0].clone(), paths }
+}

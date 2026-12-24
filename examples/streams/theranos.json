@@ -1,0 +1,13 @@
+{
+  "$schema": "../../theranos.schema.json",
+  "name": "One drop from stdin",
+  "panels": [{
+    "name": "Count bytes",
+    "reference": "Python",
+    "targets": [
+      { "name": "Python", "run": ["python3", "-c", "import sys; print(len(sys.stdin.buffer.read()))"] },
+      { "name": "Node.js", "run": ["node", "-e", "console.log(require('node:fs').readFileSync(0).length)"] }
+    ],
+    "samples": [{ "name": "Same bytes" }]
+  }]
+}

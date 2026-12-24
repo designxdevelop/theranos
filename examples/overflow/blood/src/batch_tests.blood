@@ -1,0 +1,9 @@
+namespace batch
+
+// The first version of this format stored a count in one byte.
+// Deliberately wrong: remove the mask, then replay the failure.
+test "[B+] batch size survives storage" (seed: u64, mut t: std.Tape) {
+    let count = t.uint_span(0, 1024)
+    let stored = count & 255
+    assert stored == count
+}

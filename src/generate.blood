@@ -1,0 +1,112 @@
+namespace theranos
+
+priv fn validate_window(first: u64, count: u64, targets: u64) fails { Problem } {
+    if count < 1 || count > 1000 { fail problem("generated sample count must be 1–1000") }
+    if targets > 10_000 / count { fail problem("limit generated checks to 10000 per panel") }
+    if first > std.u64.MAX - (count - 1) { fail problem("generated seed range overflows u64") }
+}
+
+priv fn generator_window(panel: Panel, opts: Options) -> (u64, u64) fails { Problem } {
+    let .Some(g) = panel.generate else { return (0, 0) }
+    if panel.reference.is_empty() { fail problem("panel '${panel.name}': generate needs a reference") }
+    if g.args.is_empty() || g.args.len() > 64 { fail problem("generate.args needs 1–64 integer ranges") }
+    for range in g.args {
+        if range.min > range.max { fail problem("generate.args: min must not exceed max") }
+    }
+    validate_window(g.seed, g.count, panel.targets.len())?
+    let first = opts.seed ?? g.seed
+    let count = opts.cases ?? g.count
+    validate_window(first, count, panel.targets.len())?
+    (first, count)
+}
+
+// Each seed has its own tape. Filtering, reordering, sharding and worker
+// count cannot change a later sample. Blood occasionally draws an edge.
+priv fn generate_sample(g: Generator, seed: u64) -> Sample {
+    let tape = std.tape.fresh_biased(seed)
+    let args: Vec<str> = []
+    for range in g.args { args.push("${tape.int_span(range.min, range.max)}") }
+    Sample { name: "seed $seed", args }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PanelReplay {
+    panel: str,
+    sample: str,
+    target: str,
+    args: Vec<str>,
+}
+
+priv fn integer_arg(arg: str) -> bool {
+    let parsed: Option<i64> = try std.num.parse_i64(arg)
+    let .Some(value) = parsed else { return false }
+    "$value" == arg
+}
+
+priv fn reducible(check: Check) -> bool {
+    check.reference.is_some() && check.expected.exit == 0 && check.expected.stderr.is_none() &&
+        check.expected.stdout.is_none() && check.stdin.is_none() && check.stdin_bytes.is_none() &&
+        !check.sample_args.is_empty() && check.sample_args.len() <= 64 &&
+        (check.sample_args.all { arg => integer_arg(arg) })
+}
+
+priv fn replace_sample_args(mut check: Check, args: Vec<str>) {
+    let n = check.sample_args.len()
+    if compiled(check.framework) {
+        check.binary_args.truncate(check.binary_args.len() - n)
+        check.binary_args.append_cloned(args)
+    } else {
+        check.run.truncate(check.run.len() - n)
+        check.run.append_cloned(args)
+    }
+    check.sample_args = args.clone()
+}
+
+// Replay takes only labels and decimal integers. Find both commands in the
+// current plan and reject changed arity, changed contracts or invalid ranges.
+priv fn replay_panel(mut plan: Plan, text: str) fails { Problem } {
+    let replay = std.json.decode<PanelReplay>(text) catch {
+        bad => fail problem("invalid --replay: ${bad.format_in(text)}"),
+    }
+    let pair: Vec<Check> = []
+    for check in plan.checks {
+        if check.panel != replay.panel || check.name != replay.sample || check.target != replay.target { continue }
+        let .Some(index) = check.reference else { fail problem("replay needs a reference comparison") }
+        if !reducible(check) || replay.args.len() != check.sample_args.len() {
+            fail problem("replay needs the original number of integer arguments")
+        }
+        for i in 0..replay.args.len() {
+            let arg = replay.args[i]
+            if !integer_arg(arg) { fail problem("replay accepts only canonical signed 64-bit integers") }
+            let value = std.num.parse_i64(arg) ?? 0
+            if !check.ranges.is_empty() && (value < check.ranges[i].min || value > check.ranges[i].max) {
+                fail problem("replay argument ${i + 1} is outside the declared range")
+            }
+        }
+        pair.push(plan.checks[index].clone())
+        pair.push(check.clone())
+        break
+    }
+    if pair.is_empty() { fail problem("no matching panel, sample and target for --replay") }
+    pair[1].reference = .Some(0)
+    for check in mut pair { replace_sample_args(mut check, replay.args) }
+    plan.checks = move pair
+}
+
+priv fn replay_command(source: str, check: Check, args: Vec<str>, opts: Options) -> str {
+    let replay = PanelReplay {
+        panel: check.panel.clone(), sample: check.name.clone(), target: check.target.clone(), args: args.clone(),
+    }
+    let argv: Vec<str> = ["theranos"]
+    if opts.native { argv.push("--native") }
+    if opts.builtin { argv.push("--builtin") }
+    if opts.fetch { argv.push("--fetch") }
+    if opts.timeout is .Some(ms) { argv.push("--timeout"); argv.push("$ms") }
+    if opts.seed is .Some(seed) { argv.push("--seed"); argv.push("$seed") }
+    if opts.cases is .Some(count) { argv.push("--cases"); argv.push("$count") }
+    argv.push("--replay")
+    argv.push(std.json.encode(replay))
+    argv.push(if source.starts_with("-") { "./$source" } else { source.clone() })
+    command_line(argv)
+}

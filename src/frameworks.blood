@@ -1,0 +1,121 @@
+namespace theranos
+
+// Keep native commands and compatibility metadata together. The website
+// reads this catalog from `theranos --json frameworks`.
+@derive(std.Json)
+priv struct Framework {
+    id: str,
+    name: str,
+    run: Vec<str>,
+    builtin: bool,
+    fetch: str,
+}
+
+priv fn adapter(move id: str, move name: str, move run: Vec<str>) -> Framework {
+    let builtin = js_compat(id) || id == "pytest" || id == "c" || id == "cpp"
+    let fetch = fetch_package(id)
+    Framework { id, name, run, builtin, fetch }
+}
+
+priv fn catalog() -> Vec<Framework> {
+    [
+        adapter("blood", "Blood", ["blood", "test"]),
+        adapter("node", "Node.js test", ["node", "--test"]),
+        adapter("bun", "Bun", ["bun", "test"]),
+        adapter("deno", "Deno", ["deno", "test"]),
+        adapter("vitest", "Vitest", ["vitest", "run"]),
+        adapter("jest", "Jest", ["jest", "--ci"]),
+        adapter("mocha", "Mocha", ["mocha"]),
+        adapter("ava", "AVA", ["ava"]),
+        adapter("jasmine", "Jasmine", ["jasmine"]),
+        adapter("playwright", "Playwright", ["playwright", "test"]),
+        adapter("cypress", "Cypress", ["cypress", "run"]),
+        adapter("pytest", "pytest", ["python3", "-m", "pytest"]),
+        adapter("unittest", "unittest", ["python3", "-m", "unittest", "discover"]),
+        adapter("nose2", "nose2", ["python3", "-m", "nose2"]),
+        adapter("django", "Django", ["python3", "manage.py", "test"]),
+        adapter("go", "Go test", ["go", "test", "./..."]),
+        adapter("cargo", "Rust / Cargo", ["cargo", "test"]),
+        adapter("rust", "Rust file", ["rustc", "--test"]),
+        adapter("c", "C file", ["cc", "-std=c11"]),
+        adapter("cpp", "C++ file", ["c++", "-std=c++17"]),
+        adapter("swift-file", "Swift file", ["swift"]),
+        adapter("blood-bin", "Blood program", ["blood", "build", "--release"]),
+        adapter("go-bin", "Go program", ["go", "build"]),
+        adapter("rust-bin", "Rust program", ["rustc"]),
+        adapter("swift-bin", "Swift program", ["swiftc"]),
+        adapter("shell", "Shell", ["sh"]),
+        adapter("rspec", "RSpec", ["rspec"]),
+        adapter("minitest", "Minitest", [
+            "ruby", "-Itest", "-e",
+            "files = Dir['{test,tests}/**/{*_test,test_*}.rb', '{*_test,test_*}.rb'].uniq.sort; abort 'No Minitest files found' if files.empty?; files.each { |file| require File.expand_path(file) }",
+            "--",
+        ]),
+        adapter("phpunit", "PHPUnit", ["phpunit"]),
+        adapter("pest", "Pest", ["pest"]),
+        adapter("maven", "Maven / JUnit / TestNG", ["mvn", "test"]),
+        adapter("gradle", "Gradle / JUnit / TestNG", ["gradle", "test"]),
+        adapter("dotnet", ".NET / xUnit / NUnit / MSTest", ["dotnet", "test"]),
+        adapter("swift", "Swift Testing / XCTest", ["swift", "test"]),
+        adapter("ctest", "CTest / GoogleTest / Catch2", ["ctest", "--output-on-failure", "--no-tests=error"]),
+        adapter("mix", "Elixir / ExUnit", ["mix", "test"]),
+        adapter("dart", "Dart", ["dart", "test"]),
+        adapter("flutter", "Flutter", ["flutter", "test"]),
+        adapter("zig", "Zig", ["zig", "build", "test"]),
+        adapter("sbt", "Scala / sbt", ["sbt", "test"]),
+    ]
+}
+
+priv fn framework(id: str) -> Framework fails { Problem } {
+    for item in move catalog() {
+        if item.id == id { return item }
+    }
+    fail problem("unknown framework '$id'; see theranos frameworks")
+}
+
+priv fn exists(dir: str, file: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(std.path.join(dir, file))?
+}
+
+// Resolve project tools in the child's working directory, including hoisted
+// workspace installs. Only look upwards as far as the supplied project root.
+priv fn local_tool(root: str, cwd: str, file: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.normalize(cwd)
+    let base = std.path.normalize(root)
+    let prefix = "./"
+    loop {
+        if exists(dir, file)? { return .Some("$prefix$file") }
+        if dir == base || dir == "." || dir == "/" || dir == ".." || dir == "" { break }
+        let parent = std.path.parent(dir) ?? ""
+        if parent == dir { break }
+        dir = if parent == "" { "." } else { parent }
+        prefix.push("../")
+    }
+    .None
+}
+
+priv fn native_command(id: str, root: str, cwd: str) -> Vec<str>
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let item = framework(id)?
+    let cmd = item.run
+    let local: str = match id {
+        "jest" | "vitest" | "mocha" | "ava" | "jasmine" | "playwright" | "cypress" => "node_modules/.bin/$id",
+        "pytest" | "unittest" | "nose2" | "django" => ".venv/bin/python",
+        "phpunit" | "pest" => "vendor/bin/$id",
+        _ => "",
+    }
+    if !local.is_empty() {
+        if local_tool(root, cwd, local)? is .Some(path) { cmd[0] = path }
+    }
+    if id == "gradle" && exists(cwd, "gradlew")? { cmd[0] = "./gradlew" }
+    if id == "maven" && exists(cwd, "mvnw")? { cmd[0] = "./mvnw" }
+    if id == "rspec" || id == "minitest" {
+        if id == "rspec" && exists(cwd, "bin/rspec")? { cmd[0] = "./bin/rspec" }
+        else if exists(cwd, "Gemfile")? {
+            let bundled: Vec<str> = ["bundle", "exec"]
+            bundled.append_move(move cmd)
+            return bundled
+        }
+    }
+    cmd
+}

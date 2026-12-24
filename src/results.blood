@@ -1,0 +1,226 @@
+namespace theranos
+
+@derive(std.Json, Eq, Copy)
+@std.Json(rename_all: "lowercase")
+priv enum Verdict { Pass, Fail, Timeout, Error, Blocked, Flaky, Skipped }
+
+priv fn label(status: Verdict) -> str {
+    match status {
+        .Pass => "PASS",
+        .Fail => "FAIL",
+        .Timeout => "TIMEOUT",
+        .Error => "ERROR",
+        .Blocked => "BLOCKED",
+        .Flaky => "FLAKY",
+        .Skipped => "SKIPPED",
+    }
+}
+
+@derive(std.Json)
+priv struct Attempt {
+    status: Verdict = .Pass,
+    duration_ms: u64 = 0,
+    exit: Option<u8> = .None,
+    signal: Option<u8> = .None,
+    reason: str = "",
+    stdout: str = "",
+    stderr: str = "",
+    truncated: bool = false,
+    @std.Json(omit_empty)
+    blood: Option<BloodResult> = .None,
+}
+
+@derive(std.Json)
+priv struct Record {
+    check: Check,
+    status: Verdict = .Pass,
+    duration_ms: u64 = 0,
+    build_ms: u64 = 0,
+    attempts: Vec<Attempt> = [],
+    @std.Json(omit_empty)
+    counterexample: Option<Counterexample> = .None,
+    @std.Json(omit_empty)
+    location: Option<Location> = .None,
+}
+
+@derive(std.Json)
+priv struct Report {
+    generator: str = "theranos",
+    version: str = VERSION,
+    name: str,
+    source: str,
+    started_at: str,
+    duration_ms: u64 = 0,
+    jobs: u64,
+    repeat: u64,
+    total: u64,
+    // Most runners give us one result per process. A Blood test process
+    // reports its individual tests; do not count it once more as a test.
+    planned: u64 = 0,
+    passed: u64 = 0,
+    failed: u64 = 0,
+    flaky: u64 = 0,
+    skipped: u64 = 0,
+    results: Vec<Record> = [],
+}
+
+priv fn normal(text: str) -> str {
+    let normalized = text.replace("\r\n", "\n")
+    if normalized.ends_with("\n") { return normalized[..normalized.len() - 1].clone() }
+    normalized
+}
+
+priv fn excerpt(text: str, difference: u64) -> str {
+    if text.len() <= 240 { return std.json.encode(text) }
+    let start = if difference > 160 { text.floor_char_boundary(difference - 120) } else { 0u64 }
+    let end = text.floor_char_boundary(std.num.min(text.len(), start + 240))
+    let head = if start > 0 { "…" } else { "" }
+    let tail = if end < text.len() { "…" } else { "" }
+    let part = text[start..end].clone()
+    "$head${std.json.encode(part)}$tail"
+}
+
+priv fn diff_text(stream: str, expected: str, actual: str) -> str {
+    let want = normal(expected)
+    let got = normal(actual)
+    if want == got { return "" }
+    let a = want.split("\n")
+    let b = got.split("\n")
+    for i in 0..std.num.max(a.len(), b.len()) {
+        if i < a.len() && i < b.len() && a[i] == b[i] { continue }
+        let offset = 0u64
+        if i < a.len() && i < b.len() {
+            let shared = std.num.min(a[i].len(), b[i].len())
+            while offset < shared && a[i].byte(offset) == b[i].byte(offset) { offset += 1 }
+        }
+        let first = if i < a.len() { excerpt(a[i], offset) } else { "<end>" }
+        let second = if i < b.len() { excerpt(b[i], offset) } else { "<end>" }
+        return "$stream differs on line ${i + 1}\n- expected $first\n+ received $second"
+    }
+    "$stream differs"
+}
+
+priv fn failure(mut attempt: Attempt, status: Verdict, reason: str) {
+    if reason.is_empty() { return }
+    if !attempt.reason.is_empty() { attempt.reason.push("\n") }
+    attempt.status = status
+    attempt.reason.push(reason)
+}
+
+// Some Linux spawn paths only return 127 when exec fails. A real program
+// may also exit 127 deliberately, so confirm that the command is missing.
+priv fn available(cmd: std.sys.Command) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cmd.cwd)) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if stat.kind != .Dir { return false }
+    if cmd.program.contains("/") {
+        return std.sys.which(std.path.join(cmd.cwd, cmd.program), .AllowScripts).is_some()
+    }
+    let dirs = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    for dir in dirs.split(":") {
+        let path = std.path.join(std.path.join(cmd.cwd, dir), cmd.program)
+        if std.sys.which(path, .AllowScripts).is_some() { return true }
+    }
+    false
+}
+
+priv fn inspect_output(raw: std.sys.BytesOutput, expected: Expected, cmd: std.sys.Command, timeout: u64) -> Attempt
+    needs { std.sys.Fs, std.sys.Env } {
+    let program = cmd.program
+    let attempt = Attempt {
+        duration_ms: raw.elapsed_ms,
+        stdout: std.text.from_utf8_lossy(raw.stdout.view_of()),
+        stderr: std.text.from_utf8_lossy(raw.stderr.view_of()),
+    }
+    if raw.spawn is .Some(err) {
+        let detail = if err.kind == .NotFound { " (check PATH and cwd)" } else { "" }
+        failure(mut attempt, .Error, "could not start $program: ${err.kind.message()}$detail")
+        return attempt
+    }
+    match raw.status {
+        .Code(code) => { attempt.exit = .Some(code) },
+        .Signal(number) => { attempt.signal = .Some(number) },
+        .Unknown => {},
+    }
+    if raw.timed_out {
+        failure(mut attempt, .Timeout, "deadline exceeded: $timeout ms")
+        return attempt
+    }
+    if raw.truncated {
+        attempt.truncated = true
+        failure(mut attempt, .Error, "process exceeded the capture limit")
+        return attempt
+    }
+    if attempt.exit == .Some(127) && attempt.stdout.is_empty() && attempt.stderr.is_empty() && !available(cmd) {
+        attempt.exit = .None
+        failure(mut attempt, .Error, "could not start $program (check PATH and cwd)")
+        return attempt
+    }
+    match raw.status {
+        .Code(code) => if code != expected.exit {
+            failure(mut attempt, .Fail, "expected exit ${expected.exit}, received $code")
+        },
+        .Signal(number) => failure(mut attempt, .Error, "terminated by signal $number"),
+        .Unknown => failure(mut attempt, .Error, "no exit status"),
+    }
+    if expected.stdout is .Some(want) {
+        let diff = diff_text("stdout", want, attempt.stdout)
+        if attempt.status != .Error { failure(mut attempt, .Fail, diff) }
+    }
+    if expected.stderr is .Some(want) {
+        let diff = diff_text("stderr", want, attempt.stderr)
+        if attempt.status != .Error { failure(mut attempt, .Fail, diff) }
+    }
+    attempt
+}
+
+priv fn compare_reference(mut attempt: Attempt, ref_record: Record, round: u64) {
+    if attempt.status != .Pass { return }
+    let name = ref_record.check.target
+    if round >= ref_record.attempts.len() || ref_record.attempts[round].status != .Pass {
+        failure(mut attempt, .Blocked, "reference '$name' did not pass")
+        return
+    }
+    let diff = diff_text("stdout vs $name", ref_record.attempts[round].stdout, attempt.stdout)
+    failure(mut attempt, .Fail, diff)
+}
+
+// Compare the full streams above; keep the beginning and end in reports.
+priv const LOG_LIMIT: u64 = 65_536
+
+priv fn limit_log(mut text: str) -> bool {
+    if text.len() <= LOG_LIMIT { return false }
+    let a = text.floor_char_boundary(LOG_LIMIT / 2)
+    let b = text.floor_char_boundary(text.len() - LOG_LIMIT / 2)
+    let trimmed = text[..a].clone()
+    trimmed.push("\n… ${b - a} bytes omitted …\n")
+    trimmed.push(text[b..])
+    text = move trimmed
+    true
+}
+
+priv fn summarize(mut report: Report) {
+    for record in mut report.results {
+        let successful = 0u64
+        record.duration_ms = record.build_ms
+        for attempt in mut record.attempts {
+            record.duration_ms += attempt.duration_ms
+            if attempt.status == .Pass { successful += 1 }
+            else if attempt.status != .Skipped && record.status == .Pass { record.status = attempt.status }
+            if limit_log(mut attempt.stdout) { attempt.truncated = true }
+            if limit_log(mut attempt.stderr) { attempt.truncated = true }
+        }
+        if successful == 0 && record.status == .Pass {
+            record.status = .Skipped
+            report.skipped += 1
+            continue
+        }
+        if successful > 0 && record.status != .Pass {
+            record.status = .Flaky
+            report.flaky += 1
+        }
+        if record.status == .Pass { report.passed += 1 }
+        else { report.failed += 1 }
+    }
+}

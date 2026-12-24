@@ -1,0 +1,129 @@
+namespace theranos
+
+priv fn ends_in(path: str, suffixes: [str]) -> bool {
+    for suffix in suffixes { if path.ends_with(suffix) { return true } }
+    false
+}
+
+priv fn contains_any(text: str, parts: [str]) -> bool {
+    for part in parts { if text.contains(part) { return true } }
+    false
+}
+
+priv fn language(file: str) -> str {
+    if file.ends_with(".blood") { return "blood" }
+    if ends_in(file, [".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".tsx", ".jsx"]) { return "js" }
+    if file.ends_with(".py") { return "py" }
+    if file.ends_with(".rb") { return "ruby" }
+    if file.ends_with(".go") { return "go" }
+    if file.ends_with(".rs") { return "rust" }
+    if file.ends_with(".swift") { return "swift" }
+    if file.ends_with(".c") { return "c" }
+    if ends_in(file, [".cpp", ".cc", ".cxx", ".C"]) { return "cpp" }
+    if file.ends_with(".sh") { return "shell" }
+    if file.ends_with(".php") { return "php" }
+    if file.ends_with(".zig") { return "zig" }
+    if file.ends_with(".exs") { return "mix" }
+    if file.ends_with(".dart") { return "dart" }
+    ""
+}
+
+priv fn looks_like_test(file: str) -> bool {
+    let stem = file[..file.rfind(".") ?? file.len()]
+    stem == "test" || stem == "spec" || stem.starts_with("test_") || stem.starts_with("test-") ||
+        ends_in(stem, [".test", ".spec", "_test", "_spec", "-test", "-spec", "Tests", "Test"]) ||
+        file.ends_with("_tests.blood")
+}
+
+priv fn javascript_runner(text: str, file: str) -> str {
+    if text.contains("node:test") { return "node" }
+    if text.contains("bun:test") { return "bun" }
+    if text.contains("vitest") { return "vitest" }
+    if text.contains("@playwright/test") { return "playwright" }
+    if contains_any(text, ["from 'ava'", "from \"ava\"", "require('ava')", "require(\"ava\")"]) { return "ava" }
+    if text.contains("Deno.test(") { return "deno" }
+    if text.contains("mocha") { return "mocha" }
+    if contains_any(text, ["@jest/globals", "jest.", "expect(", "describe(", "test(", "it("]) { return "jest" }
+    if ends_in(file, [".tsx", ".jsx"]) { return "bun" }
+    "node"
+}
+
+priv fn path_parent(path: str) -> str {
+    let parent = std.path.parent(path) ?? ""
+    if parent.is_empty() { "." } else { parent }
+}
+
+// Find an explicit file's nearest tool installation. The process stays at
+// the project root so tests can import production code with ordinary paths.
+priv fn project_for_file(path: str, lang: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let markers: Vec<str> = match lang {
+        "blood" => ["package.blood", "workspace.blood"],
+        "js" => ["package.json", "node_modules", "bun.lock", "deno.json"],
+        "py" => ["pyproject.toml", "pytest.ini", ".venv", "setup.py"],
+        "ruby" => ["Gemfile", ".rspec"],
+        "php" => ["composer.json"],
+        "mix" => ["mix.exs"],
+        "dart" => ["pubspec.yaml"],
+        _ => [],
+    }
+    if markers.is_empty() { return "." }
+    let dir = path_parent(path)
+    loop {
+        for marker in markers { if exists(dir, marker)? { return dir } }
+        if dir == "." || dir == "/" || dir == ".." || exists(dir, ".git")? { break }
+        let parent = path_parent(dir)
+        if parent == dir { break }
+        dir = parent
+    }
+    "."
+}
+
+priv fn file_suite(root: str, path: str, explicit: bool) -> Suite
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let lang = language(path)
+    let full = std.path.join(root, path)
+    let file = std.path.file_name(path) ?? path.clone()
+    let cwd = if explicit { project_for_file(path, lang)? } else { "." }
+    let arg = if cwd != "." { std.path.relative(cwd, path) } else { path.clone() }
+    if arg.starts_with("-") { arg = "./$arg" }
+    let s = Suite { name: path.clone(), args: [arg.clone()], cwd }
+    match lang {
+        "js" => {
+            let text = read_text(full)?
+            s.framework = javascript_runner(text, file)
+            // Bun treats a bare filename as a substring search.
+            if s.framework == "bun" && !arg.contains("/") { s.args[0] = "./$arg" }
+        },
+        "py" => {
+            let text = read_text(full)?
+            if text.contains("unittest") && !text.contains("pytest") {
+                s.framework = "unittest"
+                s.args = ["-s", path_parent(arg), "-p", file.clone()]
+            } else if looks_like_test(file) || contains_any(text, ["pytest", "def test_", "class Test"]) {
+                s.framework = "pytest"
+            } else {
+                s.run = ["python3"]
+            }
+        },
+        "ruby" => {
+            if file.ends_with("_spec.rb") { s.framework = "rspec" }
+            else { s.run = ["ruby", "-Itest"] }
+        },
+        "php" => {
+            s.framework = if exists(std.path.join(root, s.cwd), "vendor/bin/pest")? { "pest" } else { "phpunit" }
+        },
+        "go" => { s.framework = "go" },
+        "swift" => { s.framework = "swift-file" },
+        "c" | "cpp" | "rust" | "shell" | "mix" | "dart" | "blood" => { s.framework = lang.clone() },
+        "zig" => { s.run = ["zig", "test"] },
+        _ => {
+            let stat = std.sys.Fs.stat(full)?
+            if (stat.mode & 73) == 0 {
+                fail problem("unrecognized test file '$path'; use theranos -- COMMAND [ARGS…]")
+            }
+            s.run = [if path.contains("/") { path.clone() } else { "./$path" }]
+            s.args = []
+        },
+    }
+    s
+}

@@ -1,0 +1,171 @@
+namespace theranos
+
+// Everything works offline. The markup contains the full report; the only
+// script enhances filtering and disclosure. Child text never enters a script.
+priv const REPORT_HEAD: str = r##"<!doctype html>
+<!-- Theranos report -->
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<style>
+*{box-sizing:border-box}
+:root{--paper:#fbfaf7;--ink:#221f1d;--line:#d9d5ce;--muted:#665f58;--red:#af1328;--pass:#16644d;--tint:#efece5;--mono:ui-monospace,'SFMono-Regular',Consolas,monospace}
+body{background:var(--paper);color:var(--ink);font:1rem/1.5 system-ui,sans-serif;margin:0 auto;width:min(calc(100% - 2.5rem),68rem);padding:3.25rem 0}
+header,footer,nav,.stats,summary,.row{display:flex;align-items:center;gap:1rem}
+header,footer,.row{justify-content:space-between;flex-wrap:wrap}
+header{padding-bottom:1.25rem;border-bottom:.125rem solid}
+.word{display:inline-flex;align-items:center;gap:.5rem;color:var(--red);font-weight:720;font-size:1.6rem;letter-spacing:-.065em}
+.meta,footer,code,pre,button,input,.status,.clock,.tag{font: .81rem/1.55 var(--mono)}
+.meta,footer,.clock,.tag{color:var(--muted)}
+.meta{text-align:right}
+.row{padding:2.35rem 0 2rem}
+h1{margin:0;line-height:1;letter-spacing:-.055em;font:normal clamp(2.8rem,6vw,5.25rem)/1 Georgia,serif;overflow-wrap:anywhere}
+.stats{gap:1.75rem}
+.stats span{font:.72rem/1.3 var(--mono);text-transform:uppercase;letter-spacing:.055em}
+.stats b{display:block;font:500 2rem/1.3 var(--mono);letter-spacing:-.07em}
+.pass{color:var(--pass)}.bad{color:var(--red)}.skipped{color:var(--muted)}
+.strip{display:flex;flex-wrap:wrap;gap:.2rem;margin-bottom:.75rem}
+.strip a{flex:1 0 .35rem;height:1.4rem;background:currentColor;border-radius:.1rem}
+.strip a:hover,.strip a:focus-visible{transform:scaleY(1.32)}
+.legend{font:.76rem/1.5 var(--mono);display:flex;justify-content:space-between;gap:1rem;flex-wrap:wrap;color:var(--muted)}
+nav{margin:2.3rem 0 1rem;gap:.4rem;flex-wrap:wrap}
+button,input{border:.0625rem solid var(--line);border-radius:.32rem;padding:.55rem .75rem;color:inherit;background:none}
+button{cursor:pointer}button:hover{background:var(--tint)}button[aria-pressed=true]{background:var(--ink);color:var(--paper);border-color:var(--ink)}
+input{margin-left:auto;max-width:100%;background:var(--paper)}:focus-visible{outline:.15rem solid var(--red);outline-offset:.15rem}
+details{border-top:.0625rem solid var(--line);scroll-margin:2rem}
+summary{list-style:none;cursor:pointer;min-height:3.6rem;padding:.8rem .5rem}
+summary::-webkit-details-marker{display:none}
+summary::before{content:'+';font:1.1rem var(--mono);color:var(--muted)}
+details[open]>summary::before{content:'−'}
+summary:hover,details[open]>summary{background:var(--tint)}
+summary strong{font-weight:550;letter-spacing:-.02em;overflow-wrap:anywhere}
+.status{min-width:4.5rem;font-weight:700}
+.clock{margin-left:auto;white-space:nowrap}
+.body{padding:.2rem 1.5rem 1.3rem;border-left:.14rem solid currentColor}
+.body>*{color:var(--ink)}.body>p{color:var(--muted)}
+code,pre,.body p{white-space:pre-wrap;overflow-wrap:anywhere;tab-size:4}
+pre{border-left:.12rem solid var(--line);padding:.2rem 1rem;margin:.5rem 0}
+.body .reason{color:var(--red);border-color:var(--red)}
+.body small{display:block;margin:1rem 0 .3rem;font:.75rem var(--mono);color:var(--muted)}
+footer{border-top:.125rem solid var(--ink);margin-top:1rem;padding-top:1.2rem}
+[hidden]{display:none!important}
+@media(max-width:42rem){body{padding:1.6rem 0}header{gap:.4rem}.meta{text-align:left}.tag{display:none}.row{padding:1.6rem 0}input{width:100%}summary{gap:.5rem;padding:.75rem 0}.status{min-width:3.8rem;font-size:.72rem}.clock{font-size:.72rem}.body{padding:.2rem .8rem 1rem}.stats b{font-size:1.6rem}}
+@media(prefers-color-scheme:dark){:root{--paper:#171615;--ink:#f9f6ed;--line:#443f39;--tint:#292623;--muted:#b7afa5;--pass:#76cfa8;--red:#ff6b78}}
+@media print{nav,.strip{display:none!important}body{padding:0;width:100%;background:white;color:black}details,details[hidden],details::details-content{display:block!important;content-visibility:visible}details{break-inside:avoid}}
+</style>
+"##
+
+priv const REPORT_FILTER: str = r##"
+<nav aria-label="Filter results" hidden>
+<button type="button" data-filter="all" aria-pressed="true">All</button>
+<button type="button" data-filter="bad" aria-pressed="false">Failures</button>
+<button type="button" data-filter="pass" aria-pressed="false">Passed</button>
+<input type="search" placeholder="Filter by name or command" size="28" aria-label="Filter by name or command">
+<button type="button" id="expand">Expand all</button>
+</nav>
+<p id="empty" role="status" hidden>No checks match this filter.</p>
+"##
+
+priv const REPORT_SCRIPT: str = r##"
+<script>
+const $ = s => document.querySelector(s), all = s => [...document.querySelectorAll(s)];
+const checks = all('details'), buttons = all('[data-filter]');
+const names = checks.map(d => (d.querySelector('summary').textContent + ' ' + d.querySelector('code').textContent).toLowerCase());
+let filter = 'all', frame = 0;
+function updateExpand() {
+  frame = 0;
+  $('#expand').disabled = !checks.some(d => !d.hidden);
+  $('#expand').textContent = checks.some(d => !d.hidden && !d.open) ? 'Expand all' : 'Collapse all';
+}
+function show() {
+  const q = $('input').value.trim().toLowerCase();
+  buttons.forEach(b => b.setAttribute('aria-pressed', b.dataset.filter === filter));
+  checks.forEach((d,i) => d.hidden = !(filter === 'all' || d.dataset.status === filter) || !names[i].includes(q));
+  $('#empty').hidden = checks.some(d => !d.hidden);
+  updateExpand();
+}
+buttons.forEach(b => b.onclick = () => {filter = b.dataset.filter; show()});
+$('input').oninput = show;
+$('#expand').onclick = () => {
+  const expand = checks.some(d => !d.hidden && !d.open);
+  checks.forEach(d => {if (!d.hidden) d.open = expand});
+  updateExpand();
+};
+checks.forEach(d => d.addEventListener('toggle', () => {
+  if (!frame) frame = requestAnimationFrame(updateExpand);
+}));
+all('.strip a').forEach((a, i) => a.onclick = () => {
+  $('input').value = ''; filter = 'all'; show(); checks[i].open = true;
+});
+show();
+$('nav').hidden = false;
+</script></body></html>
+"##
+
+priv fn report_row(mut out: str, result: Record, i: u64) {
+    let ok = result.status == .Pass
+    let tone = if ok { "pass" } else if result.status == .Skipped { "skipped" } else { "bad" }
+    let opened = if tone == "bad" { " open" } else { "" }
+    let check = result.check
+    out.push("<details id=\"check-$i\" data-status=\"$tone\"$opened><summary>")
+    out.push("<span class=\"status $tone\">${label(result.status)}</span>")
+    out.push("<span class=\"tag\">${escape(check.blood_type)}</span>")
+    let timing = if check.blood_test.is_empty() { "${result.duration_ms} ms" } else { "Blood" }
+    out.push("<strong>${escape(display_title(check))}</strong><span class=\"clock\">$timing</span></summary>")
+    out.push("<div class=\"body $tone\"><p><code>${escape(check_command(check))}</code></p>")
+    if result.status == .Skipped { out.push("<p>Stopped after an earlier failure.</p>") }
+    out.push("<p class=\"tag\">${escape(check.engine)} · deadline ${check.timeout_ms} ms")
+    if result.build_ms > 0 { out.push(" · build ${result.build_ms} ms") }
+    if check.reference is .Some(n) { out.push(" · reference: check ${n + 1}") }
+    out.push("</p>")
+    if result.location is .Some(loc) { out.push("<p><code>${escape(file_position(loc))}</code></p>") }
+    for n in 0..result.attempts.len() {
+        let attempt = result.attempts[n]
+        let status = label(attempt.status)
+        out.push("<small>Run ${n + 1} · $status")
+        if attempt.blood is .Some(b) { out.push(" · ${escape(blood_info(b))}") }
+        else if check.blood_test.is_empty() { out.push(" · ${attempt.duration_ms} ms") }
+        if attempt.exit is .Some(code) { out.push(" · exit $code") }
+        if attempt.signal is .Some(sig) { out.push(" · signal $sig") }
+        out.push("</small>")
+        if !attempt.reason.is_empty() { out.push("<pre class=\"reason\">${escape(attempt.reason)}</pre>") }
+        if attempt.status != .Pass && attempt.blood is .Some(b) {
+            out.push("<small>Replay</small><pre>${escape(blood_rerun(check, b))}</pre>")
+        }
+        if !attempt.stdout.is_empty() { out.push("<small>stdout</small><pre>${escape(attempt.stdout)}</pre>") }
+        if !attempt.stderr.is_empty() { out.push("<small>stderr</small><pre>${escape(attempt.stderr)}</pre>") }
+    }
+    if result.counterexample is .Some(witness) {
+        out.push("<small>Counterexample</small><pre>${escape(describe_example(witness))}</pre>")
+    }
+    out.push("</div></details>\n")
+}
+
+priv fn html(report: Report) -> str {
+    let out = REPORT_HEAD.clone()
+    let name = escape(report.name)
+    out.push("<title>$name · Theranos lab report</title></head><body><header>")
+    out.push(r##"<div class="word"><svg aria-hidden="true" viewBox="0 0 20 26" width="22" height="29"><path fill="currentColor" d="M10 0C8 5 1 11 1 16a9 9 0 1 0 18 0c0-5-7-11-9-16Z"/><path d="M5 16q0 4 4 5" stroke="white" stroke-width="1.5" fill="none"/></svg>theranos</div>"##)
+    out.push("<div class=\"meta\">LAB REPORT / v${report.version}<br>${escape(report.started_at)}</div></header>")
+    out.push("<main><div class=\"row\"><h1>$name</h1><div class=\"stats\">")
+    out.push("<span class=\"pass\"><b>${report.passed}</b>Passed</span><span class=\"bad\"><b>${report.failed}</b>Failed</span>")
+    out.push("<span><b>${seconds(report.duration_ms)}s</b>Elapsed</span></div></div>")
+    out.push("<div class=\"strip\" aria-label=\"Jump to check\">")
+    for i in 0..report.results.len() {
+        let item = report.results[i]
+        let tone = if item.status == .Pass { "pass" } else if item.status == .Skipped { "skipped" } else { "bad" }
+        let hint = "${label(item.status)}: ${escape(title(item.check))}"
+        out.push("<a href=\"#check-$i\" class=\"$tone\" title=\"$hint\" aria-label=\"$hint\"></a>")
+    }
+    let noun = if report.total == 1 { "check" } else { "checks" }
+    let repeat = if report.repeat == 1 { "" } else { " × ${report.repeat} runs" }
+    let workers = std.num.min(report.jobs, report.planned)
+    let concurrency = if workers == 1 { "One process at a time" } else { "Up to $workers processes at once" }
+    out.push("</div><div class=\"legend\"><span>${report.total} $noun$repeat · ${report.flaky} flaky · ${report.skipped} skipped</span>")
+    out.push("<span>$concurrency</span></div>")
+    out.push(REPORT_FILTER)
+    for i in 0..report.results.len() { report_row(mut out, report.results[i], i) }
+    out.push("</main><footer><span>Theranos / Written in Blood</span><span>For software use only.</span></footer>")
+    out.push(REPORT_SCRIPT)
+    out
+}

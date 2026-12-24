@@ -1,0 +1,343 @@
+namespace theranos
+
+@derive(std.Json)
+priv struct Location {
+    file: str,
+    line: u64,
+    column: u64 = 0,
+}
+
+priv fn file_position(loc: Location) -> str {
+    let col = if loc.column == 0 { "" } else { ":${loc.column}" }
+    "${loc.file}:${loc.line}$col"
+}
+
+// Resolve a diagnostic against its child's working directory. Accept only
+// real files inside the checkout, never temporary runner code or dependencies.
+priv fn source_path(root: str, cwd: str, path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() || path.len() > 4096 || path.contains("\0") || path.contains("\n") ||
+        path.contains("\r") || clean(path) != path { return "" }
+    let absolute = std.sys.Fs.resolve(std.path.join(cwd, path)) ?? ""
+    if absolute.is_empty() { return "" }
+    let relative = std.path.relative(root, absolute)
+    if relative.starts_with("../") || relative == ".." || relative.is_empty() ||
+        relative.contains("\n") || clean(relative) != relative ||
+        contains_any("/$relative", ["/node_modules/", "/.venv/", "/vendor/", "/.blood/", "/.theranos.blood-tmp-"]) { return "" }
+    let stat = std.sys.Fs.stat(absolute) catch { std.sys.IoError { .. } => return "" }
+    if stat.kind == .File { relative } else { "" }
+}
+
+priv fn digits_at(text: str, start: u64) -> (u64, u64) {
+    let end = start
+    while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }
+    if end == start || end - start > 9 { return (0, end) }
+    (std.num.parse_u64(text[start..end]) ?? 0, end)
+}
+
+priv fn coordinate_end(line: str, end: u64) -> bool {
+    if end == line.len() { return true }
+    match line.byte(end) {
+        ' ' | '\t' | ')' | ']' | ':' | ',' => true,
+        _ => false,
+    }
+}
+
+// Keep offsets in bytes at ASCII delimiters, so paths may include spaces
+// and multibyte names. Recognize Python tracebacks as well as file:line[:col].
+priv fn diagnostic_line(text: str, root: str, cwd: str) -> Option<Location> needs { std.sys.Fs } {
+    let line = text.trim()
+    if line.starts_with("File \"") {
+        let end = line.rfind("\", line ") ?? 0
+        if end > 6 {
+            let file = source_path(root, cwd, line[6..end].clone())
+            let (number, after) = digits_at(line, end + 8)
+            if number > 0 && coordinate_end(line, after) && !file.is_empty() {
+                return .Some(Location { file, line: number })
+            }
+        }
+    }
+    let from = 0u64
+    while from < line.len() {
+        let colon = line.find_from(":", from) ?? line.len()
+        if colon == line.len() { break }
+        from = colon + 1
+        let (number, end) = digits_at(line, from)
+        if number == 0 || !coordinate_end(line, end) { continue }
+        let col = 0u64
+        if end < line.len() && line.byte(end) == ':' {
+            let (value, after) = digits_at(line, end + 1)
+            if after > end + 1 && (value == 0 || !coordinate_end(line, after)) { continue }
+            col = value
+        }
+        let path = line[..colon].trim()
+        for marker in [" (", " at ", "--> ", "❯ ", "→ "] {
+            if (try path.rfind(marker)) is .Ok(pos) { path = path[pos + marker.len()..].clone() }
+        }
+        if path.starts_with("at ") { path = path[3..].clone() }
+        if path.starts_with("file:///") {
+            let decoded = ""
+            std.enc.push_percent_decode_lossy(mut decoded, path[7..])
+            path = move decoded
+        }
+        if !path.contains(".") { continue }
+        let file = source_path(root, cwd, path)
+        if !file.is_empty() { return .Some(Location { file, line: number, column: col }) }
+    }
+    .None
+}
+
+priv fn diagnostic_location(attempt: Attempt, root: str, cwd: str) -> Option<Location> needs { std.sys.Fs } {
+    let scanned = 0u64
+    for text in [attempt.reason.clone(), attempt.stderr.clone(), attempt.stdout.clone()] {
+        for line in text.lines() {
+            if line.len() > 8192 || (!line.contains(":") && !line.contains(", line ")) { continue }
+            scanned += 1
+            if scanned > 512 { return .None }
+            if diagnostic_line(line, root, cwd) is .Some(loc) { return .Some(loc.clone()) }
+        }
+    }
+    .None
+}
+
+// next_elem gives a slice relative to the array element, whereas field
+// retains its parent's offsets. Each array here holds only JSON objects;
+// the gap before each one contains punctuation and whitespace.
+priv fn object_start(text: str, from: u64) -> u64 {
+    text.find_from("{", from) ?? text.len()
+}
+
+// The name fallback matches compile_suite. Reserve the empty panel key
+// for independent commands with an explicit assertion in `expect`.
+priv fn suite_lines(text: str, mut lines: Map<str, u64>) fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(text)
+    let .Some(suites) = doc.get_field("suites")? else { return }
+    let offset = 0u64
+    let line = 1u64
+    loop {
+        let previous = suites.offset()
+        let .Some(suite) = suites.next_elem()? else { break }
+        let .Some(expect) = suite.get_field("expect")? else { continue }
+        let name = suite.opt_str("name")? ?? ""
+        if name.is_empty() { name = suite.opt_str("framework")? ?? "" }
+        if name.is_empty() { name = suite.field("run")?.index(0)?.as_str()? }
+        let at = object_start(text, previous) + expect.offset()
+        while offset < at {
+            if text.byte(offset) == 10 { line += 1 }
+            offset += 1
+        }
+        lines.insert("\0$name", line)
+    }
+}
+
+// For a contract mismatch the assertion lives in the manifest. Walk in
+// document order so we count each newline only once, even for large panels.
+priv fn manifest_lines(text: str) -> Map<str, u64> fails { std.json.Bad } {
+    let lines: Map<str, u64> = Map.new()
+    suite_lines(text, mut lines)?
+    let doc = std.json.Cursor.new(text)
+    let .Some(panels) = doc.get_field("panels")? else { return lines }
+    let list = panels
+    let offset = 0u64
+    let line = 1u64
+    loop {
+        let previous = list.offset()
+        let .Some(panel) = list.next_elem()? else { break }
+        let panel_at = object_start(text, previous)
+        let name = panel.field("name")?.as_str()?
+        let fields = panel
+        loop {
+            let .Some(field) = fields.next_field()? else { break }
+            if field.key_eq("generate") {
+                let value_at = panel_at + panel.field("generate")?.offset()
+                while offset < value_at {
+                    if text.byte(offset) == 10 { line += 1 }
+                    offset += 1
+                }
+                lines.insert("$name\0", line)
+            } else if field.key_eq("samples") {
+                let samples = panel.field("samples")?
+                loop {
+                    let before = panel_at + samples.offset()
+                    let .Some(sample) = samples.next_elem()? else { break }
+                    let label = sample.field("name")?
+                    let at = object_start(text, before) + label.offset()
+                    while offset < at {
+                        if text.byte(offset) == 10 { line += 1 }
+                        offset += 1
+                    }
+                    lines.insert("$name\0${label.as_str()?}", line)
+                }
+            }
+        }
+    }
+    lines
+}
+
+priv fn find_failure(row: Record, root: str, manifest: str, lines: Map<str, u64>) -> Option<Location> needs { std.sys.Fs } {
+    for attempt in row.attempts {
+        if attempt.status is .Pass | .Skipped { continue }
+        if attempt.reason.starts_with("stdout") || attempt.reason.starts_with("stderr") { break }
+        if diagnostic_location(attempt, root, row.check.cwd) is .Some(loc) { return .Some(loc.clone()) }
+    }
+    let key = if row.check.seed.is_none() { row.check.name.clone() } else { "" }
+    if lines.lookup("${row.check.panel}\0$key") is .Some(line) {
+        return .Some(Location { file: manifest.clone(), line })
+    }
+    .None
+}
+
+priv fn test_literal(line: str) -> str {
+    let start = line.trim_start()
+    if !start.starts_with("test ") { return "" }
+    let literal = start[5..].trim_start()
+    if !literal.starts_with("\"") { return "" }
+    let i = 1u64
+    while i < literal.len() {
+        if literal.byte(i) == '"' { return std.json.decode<str>(literal[..i + 1]) ?? "" }
+        if literal.byte(i) == '\\' { i += 1 }
+        i += 1
+    }
+    ""
+}
+
+// The VM can report a replay token without an assertion span. Index simple
+// test declarations once per package. Never invoke another compiler, follow
+// directory symlinks or guess between two declarations with the same name.
+priv fn declarations(root: str, cwd: str) -> Map<str, Location> needs { std.sys.Fs } {
+    let index: Map<str, Location> = Map.new()
+    let pending: Vec<str> = ["src"]
+    let budget = 16_777_216u64
+    let visited = 0u64
+    while !pending.is_empty() {
+        let dir = pending.pop() ?? ""
+        let path = std.path.join(cwd, dir)
+        let .Ok(stat) = try std.sys.Fs.stat(path) else { continue }
+        if stat.kind != .Dir { continue }
+        for entry in std.sys.Fs.list(path) ?? [] {
+            visited += 1
+            if visited > 4096 { return Map.new() }
+            let child = std.path.join(dir, entry.name)
+            if entry.kind == .Dir && !ignored_dir(entry.name) { pending.push(child); continue }
+            if entry.kind != .File || !entry.name.ends_with("_tests.blood") { continue }
+            let file = source_path(root, cwd, child)
+            if file.is_empty() { continue }
+            let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(root, file), budget) else { continue }
+            budget -= bytes.len()
+            let text = bytes.to_str() ?? ""
+            let number = 0u64
+            let ns = ""
+            for line in text.lines() {
+                number += 1
+                let start = line.trim_start()
+                if start.starts_with("namespace ") {
+                    let words = std.text.split_whitespace(start)
+                    ns = (words.get(1) ?? "").replace(";", "")
+                    continue
+                }
+                if ns.is_empty() || !start.starts_with("test ") { continue }
+                let label = test_literal(start)
+                if label.is_empty() { continue }
+                let name = "$ns.$label"
+                let at = if index.contains(name) { 0u64 } else { number }
+                index.insert(move name, Location { file: file.clone(), line: at })
+            }
+        }
+    }
+    index
+}
+
+priv fn locate_failures(mut report: Report) needs { std.sys.Env, std.sys.Fs } {
+    let root = std.sys.Fs.resolve(std.sys.Env.var("GITHUB_WORKSPACE") ?? ".") ?? ""
+    if root.is_empty() { return }
+    let manifest = if report.source.ends_with(".json") { source_path(root, ".", report.source) } else { "" }
+    let lines: Map<str, u64> = Map.new()
+    if !manifest.is_empty() {
+        let text = read_text(report.source) ?? ""
+        lines = manifest_lines(text) ?? Map.new()
+    }
+    let packages: Map<str, Map<str, Location>> = Map.new()
+    for i in 0..report.results.len() {
+        if report.results[i].status is .Pass | .Skipped { continue }
+        let location = find_failure(report.results[i], root, manifest, lines)
+        let check = report.results[i].check
+        if location.is_none() && !check.blood_test.is_empty() {
+            if !packages.contains(check.cwd) { packages.insert(check.cwd.clone(), declarations(root, check.cwd)) }
+            if packages.get_view(check.cwd) is .Some(tests) && tests.lookup(check.blood_test) is .Some(loc) && loc.line != 0 {
+                location = .Some(loc.clone())
+            }
+        }
+        report.results[i].location = move location
+    }
+}
+
+priv fn action_escape(text: str, property: bool) -> str {
+    let safe = clean(text).replace("##[", "# #[").replace("%", "%25").replace("\n", "%0A")
+    if property { safe.replace(":", "%3A").replace(",", "%2C") } else { safe }
+}
+
+// GitHub also scans normal console output for workflow commands.
+priv fn safe_actions_log(text: str) -> str {
+    let out = ""
+    for line in text.lines() {
+        let safe = line.replace("##[", "# #[")
+        if safe.trim().starts_with("::") { out.push("| ") }
+        out.push("$safe\n")
+    }
+    out
+}
+
+// Protect ordinary output as well as annotations. Escape a literal '#' in
+// JSON so a log reader sees no legacy workflow command and JSON still
+// round-trips the child's bytes. Files always receive the original text.
+priv fn write_console(text: str, json: bool, github: bool) needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    if (github || std.sys.Env.var("GITHUB_ACTIONS") == .Some("true")) && (text.contains("##[") || text.contains("::")) {
+        if json { std.sys.Stdio.write_out(text.replace("##[", "#\\u0023["))? }
+        else { std.sys.Stdio.write_out(safe_actions_log(text))? }
+    } else { std.sys.Stdio.write_out(text)? }
+}
+
+// Keep the exit status, but give a reviewer the assertion too when a
+// framework provides one. Don't copy the whole stack into a PR annotation.
+priv fn assertion_hint(attempt: Attempt) -> str {
+    let hint = ""
+    for text in [attempt.stderr.clone(), attempt.stdout.clone()] {
+        for line in text.lines() {
+            let trimmed = line.trim()
+            if trimmed.len() > 1024 || trimmed.contains(".theranos.blood-tmp-") { continue }
+            if trimmed.starts_with("AssertionError") || trimmed.starts_with("Error: ") ||
+                trimmed.starts_with("error: ") || trimmed.contains(": assertion failed: ") ||
+                trimmed.contains(": error: ") || trimmed.starts_with("E       ") {
+                return trimmed
+            }
+            if hint.is_empty() && (trimmed.starts_with("FAIL ") || trimmed.starts_with("--- FAIL: ") ||
+                trimmed.starts_with("assert ") || trimmed.starts_with("failed: ")) { hint = trimmed }
+        }
+    }
+    hint
+}
+
+priv fn annotate(report: Report) needs { std.sys.Stdio } {
+    for row in report.results {
+        if row.status is .Pass | .Skipped { continue }
+        let props = "title=${action_escape(title(row.check), true)}"
+        if row.location is .Some(loc) {
+            props.push(",file=${action_escape(loc.file, true)},line=${loc.line}")
+            if loc.column > 0 { props.push(",col=${loc.column}") }
+        }
+        let body = label(row.status)
+        for attempt in row.attempts {
+            if attempt.status is .Pass | .Skipped { continue }
+            body.push(": ${attempt.reason}")
+            if attempt.blood is .Some(b) { body.push("\n${blood_info(b)}\nReplay: ${blood_rerun(row.check, b)}") }
+            else if attempt.reason.contains("expected exit") {
+                let hint = assertion_hint(attempt)
+                if !hint.is_empty() { body.push("\n$hint") }
+            }
+            if !row.check.sample_args.is_empty() { body.push("\nArgs: ${std.json.encode(row.check.sample_args)}") }
+            break
+        }
+        if row.counterexample is .Some(witness) { body.push("\n${describe_example(witness)}") }
+        let end = body.floor_char_boundary(std.num.min(4096, body.len()))
+        std.sys.Stdio.eprintln("::error $props::${action_escape(body[..end], false)}")
+    }
+}

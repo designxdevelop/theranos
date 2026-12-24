@@ -1,0 +1,135 @@
+namespace theranos
+
+priv fn fetch_package(id: str) -> str {
+    match id {
+        "jest" => "jest@30.5.2",
+        "vitest" => "vitest@4.1.12",
+        "mocha" => "mocha@11.8.2",
+        "ava" => "ava@6.4.1",
+        "jasmine" => "jasmine@5.13.0",
+        "playwright" => "@playwright/test@1.66.1",
+        "pytest" => "pytest==9.2.0",
+        "nose2" => "nose2==0.16.0",
+        _ => "",
+    }
+}
+
+priv fn js_compat(id: str) -> bool {
+    id == "jest" || id == "vitest" || id == "mocha" || id == "bun"
+}
+
+priv fn installed(check: Check) -> bool needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let tool = check.run[0]
+    if check.framework == "pytest" || check.framework == "nose2" {
+        if tool.contains("/") {
+            return exists(check.cwd, std.path.join(path_parent(tool), check.framework))?
+        }
+        return std.sys.which(check.framework, .AllowScripts).is_some()
+    }
+    if tool.contains("/") { return exists(check.cwd, tool)? }
+    std.sys.which(tool, .AllowScripts).is_some()
+}
+
+priv fn engine_for(check: Check, opts: Options) -> str
+    needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let id = check.framework
+    if id == "c" || id == "cpp" {
+        return if opts.native { "native" } else { "builtin" }
+    }
+    if id == "swift-file" { return "swift" }
+    if opts.native { return "native" }
+    let builtin = js_compat(id) || id == "pytest"
+    if builtin && opts.builtin { return "builtin" }
+    let fetchable = opts.fetch && !fetch_package(id).is_empty()
+    if !(builtin || fetchable) || installed(check)? { return "native" }
+    if fetchable { "temporary" } else { "builtin" }
+}
+
+priv fn framework_suite(id: str, args: Vec<str>) -> Suite {
+    let skip = if !args.is_empty() && (
+        ((id == "go" || id == "cargo" || id == "swift" || id == "bun" || id == "playwright" || id == "blood" ||
+          id == "deno" || id == "dotnet" || id == "mix" || id == "dart" || id == "flutter" ||
+          id == "node" || id == "gradle" || id == "maven") && args[0] == "test")
+        || ((id == "vitest" || id == "cypress") && args[0] == "run")
+        || (id == "vitest" && args[0] == "--run")
+        || (id == "jest" && args[0] == "--ci")
+        || (id == "sbt" && args[0] == "test")
+        || (id == "zig" && args[0] == "build" && args.len() >= 2 && args[1] == "test")
+        || (id == "node" && args[0] == "--test")
+    ) { if id == "zig" { 2u64 } else { 1u64 } } else { 0u64 }
+    Suite { framework: id.clone(), args: args.slice(skip, args.len()) }
+}
+
+priv fn load_spec(input: Input, call: Invocation) -> (Manifest, str, str)
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let path = call.path
+    if input.direct {
+        if !(call.action is .Test | .List | .Doctor) || input.options.words.len() > 1
+            || (!input.options.words.is_empty() && call.path != ".") {
+            fail problem("use theranos [OPTIONS] -- COMMAND [ARGS…]")
+        }
+        if input.forward.is_empty() { fail problem("expected a command after --") }
+        let suite = Suite { name: input.forward[0].clone(), run: input.forward.clone() }
+        return (Manifest { name: "Direct command", suites: [suite] }, path.clone(), "command")
+    }
+    if call.action == .Demo { return (ledger_demo(true), ".", "demo") }
+    if input.options.framework is .Some(id) {
+        let suite = framework_suite(id, input.forward)
+        return (Manifest { name: "Direct run", suites: [suite] }, path.clone(), "framework")
+    }
+    if call.paths.len() == 1 {
+        let stat = std.sys.Fs.stat(path)?
+        let dir = stat.kind == .Dir
+        if dir || path.ends_with(".json") {
+            let config = if dir { std.path.join(path, "theranos.json") } else { path.clone() }
+            if dir && !std.sys.Fs.exists(config)? { return (discover(path)?, path.clone(), path.clone()) }
+            let spec = parse_manifest(read_text(config)?, config)?
+            return (spec, path_parent(config), config)
+        }
+    }
+    let files: Vec<Suite> = []
+    for file in call.paths {
+        if std.sys.Fs.stat(file)?.kind != .File { fail problem("expected a regular test file: $file") }
+        files.push(file_suite(".", file, true)?)
+    }
+    (Manifest { name: "Test files", suites: files }, ".", "files")
+}
+
+priv fn make_plan(input: Input, call: Invocation) -> Plan
+    needs { std.sys.Fs, std.sys.Env } fails { Problem, std.sys.IoError } {
+    let (manifest, root, source) = load_spec(input, call)?
+    let plan = compile_plan(manifest, root, source, input.options)?
+    select_checks(mut plan, input.options)?
+    if input.options.replay is .Some(text) { replay_panel(mut plan, text)? }
+    if input.options.shrink && !(plan.checks.any { check => reducible(check) }) {
+        fail problem("--shrink needs an agreement check with 1–64 integer arguments and no stdin or fixed output")
+    }
+    for check in mut plan.checks {
+        if input.options.input.is_some() && check.stdin.is_some() {
+            fail problem("choose --input or inline stdin for '${check.name}'")
+        }
+        if (input.options.input.is_some() || check.stdin.is_some()) && check.run[0].starts_with("-") {
+            fail problem("prefix an executable starting with '-' with ./ when using stdin")
+        }
+        check.engine = engine_for(check, input.options)?
+        // A PATH entry such as a pipx shim can point at a different Python.
+        // Use its interpreter when installed; prefer the project's .venv.
+        if check.engine == "native" && (check.framework == "pytest" || check.framework == "nose2")
+            && check.run[0] == "python3" && std.sys.which(check.framework, .AllowScripts).is_some() {
+            let args = check.run.slice(3, check.run.len())
+            check.run = [check.framework.clone()]
+            check.run.append_move(move args)
+        }
+    }
+    plan
+}
+
+priv fn init_project(dir: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let path = std.path.join(dir, "theranos.json")
+    if std.sys.Fs.exists(path)? { fail problem("$path already exists; left untouched") }
+    let manifest = discover(dir)?
+    if manifest.suites.is_empty() { manifest = ledger_demo(false) }
+    let _ = compile_plan(manifest, dir, path, Options {})?
+    write_manifest(path, manifest)?
+    path
+}

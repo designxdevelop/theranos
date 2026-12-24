@@ -1,0 +1,163 @@
+namespace theranos
+
+priv fn child_environment() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let key = pair.0
+        if key == "THERANOS_ACTIVE" || key.starts_with("BLOOD_PROF") { continue }
+        env.push("$key=${pair.1}")
+    }
+    env.push("THERANOS_ACTIVE=1")
+    env
+}
+
+priv fn command(check: Check, argv: Vec<str>, env: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(argv[0].clone())
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i].clone()) }
+    std.sys.in_dir(mut cmd, check.cwd)
+    std.sys.timeout(mut cmd, check.timeout_ms * 1_000_000)
+    cmd.env = .Some(env.clone())
+    cmd
+}
+
+// Build each standalone native test binary once. A compiler failure belongs
+// to its own check and must not discard the results of neighboring processes.
+priv fn build_files(mut report: Report, mut work: Vec<Work>, env: Vec<str>, start: u64, end: u64)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let commands: Vec<std.sys.Command> = []
+    let slots: Vec<u64> = []
+    for i in start..end {
+        if work[i].build.is_empty() { continue }
+        commands.push(command(report.results[i].check, work[i].build, env))
+        slots.push(i)
+    }
+    let builds = if commands.is_empty() { [] } else { std.sys.run_capture_batch(commands, report.jobs)? }
+    for n in 0..slots.len() {
+        let i = slots[n]
+        let timeout = report.results[i].check.timeout_ms
+        let attempt = inspect_output(builds[n], Expected {}, commands[n], timeout)
+        if attempt.status == .Pass {
+            report.results[i].build_ms = attempt.duration_ms
+        } else {
+            attempt.reason = "build failed: ${attempt.reason}"
+            if limit_log(mut attempt.stdout) { attempt.truncated = true }
+            if limit_log(mut attempt.stderr) { attempt.truncated = true }
+            work[i].build_error = .Some(attempt.clone())
+            report.results[i].attempts.push(move attempt)
+        }
+    }
+    for i in start..end {
+        if work[i].reuse is .Some(original) && work[original].build_error is .Some(err) {
+            let attempt = err.clone()
+            attempt.duration_ms = 0
+            report.results[i].attempts.push(move attempt)
+        }
+    }
+}
+
+priv fn run_checks(mut report: Report, work: Vec<Work>, env: Vec<str>, start: u64, end: u64)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let commands: Vec<std.sys.Command> = []
+    let slots: Vec<u64> = []
+    for i in start..end {
+        if !report.results[i].attempts.is_empty() { continue }
+        let check = report.results[i].check
+        if work[i].input.is_some() && !available(command(check, work[i].run, env)) {
+            report.results[i].attempts.push(Attempt {
+                status: .Error, reason: "could not start ${work[i].run[0]} (check PATH and cwd)",
+            })
+            continue
+        }
+        let cmd = command(check, with_input(work[i]), env)
+        if check.framework == "blood" && report.repeat > 1 {
+            // Repeated tests must actually run, even when Blood has a cached verdict.
+            let fresh = [entry.clone() for entry in env if !entry.starts_with("BLOOD_NO_VERDICT_CACHE=")]
+            fresh.push("BLOOD_NO_VERDICT_CACHE=1")
+            cmd.env = .Some(fresh)
+        }
+        commands.push(move cmd)
+        slots.push(i)
+    }
+    if commands.is_empty() { return }
+    for round in 0..report.repeat {
+        // The POSIX batch runs at most jobs children, drains both pipes, and
+        // kills a timed-out process group. Answers retain the original order.
+        let batch = std.sys.run_capture_batch(commands, report.jobs)?
+        for n in 0..slots.len() {
+            let i = slots[n]
+            let check = report.results[i].check
+            let attempt = inspect_output(batch[n], check.expected, commands[n], check.timeout_ms)
+            if check.reference is .Some(ref_index) { compare_reference(mut attempt, report.results[ref_index], round) }
+            if check.framework == "unittest" && attempt.status == .Pass && attempt.stderr.contains("Ran 0 tests") {
+                failure(mut attempt, .Fail, "unittest collected zero tests")
+            }
+            if check.framework == "rust" && attempt.status == .Pass && attempt.stdout.contains("running 0 tests") {
+                failure(mut attempt, .Fail, "rustc collected zero tests")
+            }
+            report.results[i].attempts.push(move attempt)
+        }
+        for i in slots {
+            // A reference can have peers in the next window. Keep its full
+            // output until every comparison has been made.
+            if i + 1 < work.len() && report.results[i + 1].check.reference == .Some(i) { continue }
+            if blood_results(report.results[i].check) { continue }
+            if limit_log(mut report.results[i].attempts[round].stdout) { report.results[i].attempts[round].truncated = true }
+            if limit_log(mut report.results[i].attempts[round].stderr) { report.results[i].attempts[round].truncated = true }
+        }
+    }
+}
+
+priv fn any_failed(results: Vec<Record>, start: u64, end: u64) -> bool {
+    for i in start..end {
+        for attempt in results[i].attempts { if attempt.status != .Pass { return true } }
+    }
+    false
+}
+
+// Bound buffered child output and environment copies on large matrices.
+// Blood's store permits only one active test selection per project.
+priv fn next_window(plan: Plan, start: u64, width: u64) -> u64 {
+    let end = std.num.min(plan.checks.len(), start + width)
+    let writers: Set<str> = Set.new()
+    for i in start..end {
+        let check = plan.checks[i]
+        if (check.framework == "blood" || check.framework == "blood-bin") &&
+            !writers.insert(std.path.normalize(check.cwd)) { return i }
+    }
+    end
+}
+
+priv fn execute_plan(plan: Plan, opts: Options) -> Report
+    needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let started = std.sys.Clock.now()
+    let report = Report {
+        name: plan.name.clone(), source: plan.source.clone(), jobs: opts.jobs,
+        started_at: std.time.format_rfc3339(std.sys.Clock.wall()),
+        repeat: opts.repeat, total: plan.checks.len(), planned: plan.checks.len(),
+    }
+    let dir = std.r#test.TempDir.with_prefix("theranos")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let work = prepare_work(plan, dir.path())?
+    prepare_input(mut work, plan, opts, dir.path())?
+    let env = child_environment()
+    for i in 0..plan.checks.len() {
+        let check = plan.checks[i].clone()
+        check.stdin = .None
+        check.stdin_bytes = work[i].stdin_bytes
+        report.results.push(Record { check })
+    }
+    let width = if opts.fail_fast { opts.jobs } else { opts.jobs * 8 }
+    let start = 0u64
+    while start < work.len() {
+        let end = next_window(plan, start, width)
+        build_files(mut report, mut work, env, start, end)?
+        run_checks(mut report, work, env, start, end)?
+        if opts.fail_fast && any_failed(report.results, start, end) { break }
+        start = end
+    }
+    if opts.shrink { shrink_failure(mut report, work, env, opts)? }
+    expand_blood(mut report)
+    summarize(mut report)
+    report.duration_ms = (std.sys.Clock.now() - started) / 1_000_000
+    report
+}

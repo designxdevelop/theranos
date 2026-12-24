@@ -1,0 +1,12 @@
+namespace cents
+
+test "[B+] the last cent survives" {
+    assert sum(["9007199254740992", "1"])? == 9_007_199_254_740_993
+}
+
+test "[B-] the ledger rejects overflow and fractions" {
+    let overflow: Option<i64> = try sum(["9223372036854775807", "1"])
+    let fraction: Option<i64> = try sum(["1.5"])
+    assert overflow.is_none()
+    assert fraction.is_none()
+}

@@ -1,0 +1,93 @@
+namespace theranos
+
+test "[A+] a single sample expands to independent commands with literal arguments" {
+    provide { std.sys.MemFs } {
+        let src = ledger_demo(true)
+        let plan = compile_plan(src, ".", "demo", Options {})?
+        assert plan.checks.len() == 12
+        assert plan.checks[0].target == "Python"
+        assert plan.checks[1].run[0] == "node"
+        assert plan.checks[4].run[5] == "-125"
+        assert plan.checks[11].expected.stdout == .Some("9007199254740993")
+        let subset = compile_plan(src, ".", "demo", Options { filter: "rUbY" })?
+        assert subset.checks.len() == 4
+        assert subset.checks[2].name == "Actual revenue"
+    }
+}
+
+test "[A-] manifest rejects unknown keys including misspelled assertions" {
+    let bad = r#"{"panels":[{"name":"x","targets":[{"run":["echo"]}],"samples":[{"name":"y","stdut":"ok"}]}]}"#
+    assert (try parse_manifest(bad, "demo.json")).is_err()
+    assert (try parse_manifest(r#"{"suites":[{"run":"echo ok"}]}"#, "a")).is_err()
+    assert (try parse_manifest(r#"{"suites":[],"suites":[]}"#, "b")).is_err()
+    assert (try parse_manifest("[]", "c")).is_err()
+    assert (try parse_manifest(r#"{"suites":[{"run":["true"],"expect":{"stdut":"x"}}]}"#, "d")).is_err()
+}
+
+test "[O-] init never clobbers a manifest and preserves a round trip" {
+    provide { std.sys.MemFs } {
+        let demo = ledger_demo(false)
+        write_manifest("theranos.json", demo)?
+        assert (try write_manifest("theranos.json", ledger_demo(true))).is_err()
+        let back = parse_manifest(read_text("theranos.json")?, "theranos.json")?
+        assert back.name == "First drop"
+        assert back.panels[0].samples[3].stdout == .Some("9007199254740993")
+    }
+}
+
+test "[AB+] filtering to a challenger retains its reference once and puts it first" {
+    provide { std.sys.MemFs } {
+        let source = r#"{"panels":[{"name":"n","reference":"gold","targets":[{"run":["x"]},{"run":["gold"]},{"run":["z"]}],"samples":[{"name":"c"}]}]}"#
+        let spec = parse_manifest(source, "config")?
+        let plan = compile_plan(spec, "/root", "config", Options { filter: "z" })?
+        assert plan.checks.len() == 2
+        assert plan.checks[0].target == "gold"
+        assert plan.checks[1].reference == .Some(0)
+        assert plan.checks[1].cwd == "/root"
+    }
+}
+
+test "[A+] framework adapters resolve local tools and keep user arguments" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app/node_modules/.bin")?
+        std.sys.Fs.make_dir_all("/app/web")?
+        std.sys.write_text("/app/node_modules/.bin/vitest", "")?
+        let suite = Suite { framework: "vitest", cwd: "web", args: ["--coverage"] }
+        let check = compile_suite(suite, "/app", Options { timeout: .Some(200) })?
+        assert check.timeout_ms == 200
+        assert check.run[0] == "./../node_modules/.bin/vitest"
+        assert check.run[1] == "run" && check.run[2] == "--coverage"
+        assert (try framework("unknown")).is_err()
+    }
+}
+
+test "[AB-] rejecting reference comparisons retain their sign after sharding" {
+    provide { std.sys.MemFs } {
+        let src = r#"{"panels":[{"name":"ledger","reference":"gold","targets":[{"run":["one"]},{"run":["gold"]}],"samples":[{"name":"valid"},{"name":"bad","exit":2}]}]}"#
+        let plan = compile_plan(parse_manifest(src, "spec")?, ".", "spec", Options {})?
+        select_checks(mut plan, Options { shard: .Some("2/2"), blood_type: .Some("ab-") })?
+        assert plan.checks.len() == 2
+        assert plan.checks[0].target == "gold"
+        assert plan.checks[1].blood_type == "AB-"
+        assert plan.checks[1].reference == .Some(0)
+    }
+}
+
+test "[B+] direct command limits are inclusive" {
+    let ok = Options { jobs: MAX_JOBS, repeat: MAX_REPEATS, timeout: .Some(MAX_TIMEOUT) }
+    assert invocation(ok)?.action == .Test
+    assert parse_shard("1/1")? == (0u64, 1u64)
+}
+
+test "[B-] only plain runner scripts can bypass a package manager" {
+    let parsed = simple_script("vitest run --no-isolate -t refund", "web")
+    assert parsed.is_some()
+    if parsed is .Some(suite) {
+        assert suite.name == "web · vitest"
+        assert suite.args == ["--no-isolate", "-t", "refund"]
+    }
+    for command in ["jest && echo ok", "jest\ntrue", "jest 'a b'", "jest *.test.ts",
+        "mocha $$FILES", "node build.js", "vitest watch", "npm run integration"] {
+        assert simple_script(command, "").is_none()
+    }
+}

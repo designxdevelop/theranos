@@ -1,0 +1,64 @@
+namespace theranos
+
+// npm exec makes a temporary CLI available on PATH but does not make it
+// importable from the project. Locate the version npm just selected. The
+// preloader also reaches child processes and worker threads such as AVA's.
+priv const NPM_LAUNCH: str = r##"
+const {spawnSync} = require('node:child_process');
+const path = require('node:path');
+const fs = require('node:fs');
+const [preload, spec, bin, ...args] = process.argv.slice(2);
+// An isolated Jest file has no configuration root. Supply the empty default
+// only when the caller and all parent directories provide no configuration.
+if (bin === 'jest' && !args.some(arg => /^(?:--config|-c)(?:=|$)/.test(arg))) {
+  let current = process.cwd();
+  for (;;) {
+    if (['package.json', ...['js','mjs','cjs','ts','cts','json'].map(ext => `jest.config.${ext}`)]
+        .some(file => fs.existsSync(path.join(current, file)))) break;
+    const parent = path.dirname(current);
+    if (parent === current) { args.unshift('--config={}'); break; }
+    current = parent;
+  }
+}
+const id = spec.slice(0, spec.lastIndexOf('@'));
+const version = spec.slice(spec.lastIndexOf('@') + 1);
+const dir = process.env.PATH.split(path.delimiter).find(folder => {
+  if (path.basename(folder) !== '.bin' || !fs.existsSync(path.join(folder, bin))) return false;
+  const file = path.resolve(folder, '..', id, 'package.json');
+  if (!fs.existsSync(file)) return false;
+  const pkg = JSON.parse(fs.readFileSync(file, 'utf8'));
+  return pkg.name === id && pkg.version === version;
+});
+if (!dir) throw Error(`npm did not provide ${spec}`);
+const modules = path.resolve(dir, '..');
+const env = {
+  ...process.env,
+  THERANOS_NPM_ROOT: modules,
+  THERANOS_NPM_ID: id,
+  NODE_PATH: [modules, process.env.NODE_PATH].filter(Boolean).join(path.delimiter),
+  NODE_OPTIONS: [process.env.NODE_OPTIONS, '--require=' + JSON.stringify(preload)].filter(Boolean).join(' '),
+};
+const run = spawnSync(path.resolve(dir, bin), args, {env, stdio:'inherit'});
+if (run.error) throw run.error;
+if (run.signal) process.kill(process.pid, run.signal);
+else process.exitCode = run.status ?? 1;
+"##
+
+priv const NPM_RESOLVE: str = r##"
+const {registerHooks} = require('node:module');
+const {pathToFileURL} = require('node:url');
+const path = require('node:path');
+const root = process.env.THERANOS_NPM_ROOT;
+const id = process.env.THERANOS_NPM_ID;
+if (root && id && registerHooks) {
+  const parentURL = pathToFileURL(path.resolve(root, '..', 'package.json')).href;
+  registerHooks({resolve(spec, ctx, next) {
+    if (spec === id || spec.startsWith(id + '/') ||
+        (id === 'jest' && spec === '@jest/globals') ||
+        (id === 'vitest' && spec.startsWith('@vitest/'))) {
+      return next(spec, {...ctx, parentURL});
+    }
+    return next(spec, ctx);
+  }});
+}
+"##
