@@ -15,10 +15,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-24.04, platform: linux-x86_64, node: 24 }
+          - { os: blacksmith-2vcpu-ubuntu-2404, platform: linux-x86_64, node: 24 }
           # Keep the oldest supported Node loader covered by the same suite.
-          - { os: ubuntu-24.04-arm, platform: linux-arm64, node: "22.18.0" }
-          - { os: macos-15, platform: macos-arm64, node: 24 }
+          - { os: blacksmith-2vcpu-ubuntu-2404-arm, platform: linux-arm64, node: "22.18.0" }
+          - { os: blacksmith-6vcpu-macos-15, platform: macos-arm64, node: 24 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -49,7 +49,7 @@ jobs:
   upstream:
     name: Compare with Mocha and pytest
     needs: verify
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
